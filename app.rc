@@ -36,6 +36,7 @@ END
 13 RCDATA "changelog.txt"
 #ifndef PUBLISHER_APP
 15 RCDATA "symbols.bin" /* function names, for readable crash reports (make-symbols.py) */
+16 RCDATA "lines.bin"   /* code address -> line of crosshair.c, for crash reports (make-symbols.py) */
 #endif
 #ifdef PUBLISHER_APP
 14 RCDATA "source-bundle.bin"

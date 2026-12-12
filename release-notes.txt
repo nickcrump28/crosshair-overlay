@@ -1,1 +1,1 @@
-Colorblind mode, safe mode (hold Shift while opening), live announcements, and a smaller download.
+If a new version turns out to be broken, your app goes back to the last good one by itself. Crash reports now point to the exact line of code, and testers see what to test in each build.

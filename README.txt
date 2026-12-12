@@ -1,5 +1,82 @@
 Crosshair Overlay v1.17.1 - by simplysoul
 
+NEW IN 1.21.0
+  Exact line in crash reports
+  - The player exe carries a small table (lines.bin, ~46 KB) of which line of crosshair.c
+    each piece of code came from (make-symbols.py builds it from a -g build; the final
+    exe is still stripped, and build.sh checks the code is identical).
+  - Crash reports get a "Where in the code" part, e.g.
+    "crosshair.c line 4120 (render_shape), called from line 3001 (ui_paint) < ...".
+    The crash key stays based on the plain-English reason, so the same crash still
+    groups into the same Discord thread after lines move.
+
+  Auto-pause a bad release (publisher)
+  - While the publisher is open it checks every 5 minutes. If the newest release is less
+    than an hour old and 3 or more PCs crashed on it (or had it undone), it pauses it:
+    GitHub marks it a pre-release named "(paused)" and makes the previous version the
+    latest again, the version is added to pulled.txt in the repo, and the bot posts it in
+    the report channel. You get a popup.
+  - Players' apps read pulled.txt: nobody installs a paused version, and apps already on
+    it go back to the newest version that isn't paused (testers too).
+  - To un-pause: History > Release to everyone (or publish that version to everyone again),
+    which also takes it out of pulled.txt. To stop a version for good, publish a fixed one.
+  - On/off: Health > "Auto-pause bad releases" (top right). It only runs while the
+    publisher is open, and needs the Health bot + your GitHub token.
+
+  "What changed?" (publisher)
+  - Next to What's new. Compares this version's source (built into the publisher) with the
+    crosshair.c on GitHub (the last version you published), function by function, and lists
+    which parts of the app changed, e.g. "Color tab (3), crash / bug reports (4)", plus how
+    many functions changed / are new / were removed. Yes copies it, to write the notes from.
+
+  Version notes for testers
+  - With "Testers only" picked, a "Please test" box appears: what testers should try. It's
+    added to the test build's release text (and remembered for next time).
+  - Testers' apps show it in Updates under Q/A tester ("simplysoul asks you to test: ..."),
+    and their "Looks good" and problem reports say what they were asked to test.
+
+NEW IN 1.20.0
+  Tester invite codes
+  - Publisher > Testers > "Make invite code": makes a code like K7QM-2XPA-9HDR (copied for
+    you), saves it to testers.txt right away, good for 7 days. Only a one-way hash of the
+    code is in the public file.
+  - The player enters it in Updates > Tester invite (or tray menu > Enter a tester invite
+    code). Their app checks it against testers.txt, becomes a tester, and posts
+    "Tester invite used" with their ID to the report channel.
+  - Next time you open Testers (with the Health bot set up), the code's line is swapped for
+    that player's ID. That's what makes it one-time: after the swap the code is gone, and
+    whoever used it first is the one who's kept.
+
+  Crash threads (needs the Health bot + your GitHub token)
+  - Every crash/error gets a "crash key" (the same reason = the same key, on every PC and
+    version). It's in the report's footer.
+  - Health starts a Discord thread for each kind of crash and saves crash-threads.txt
+    (key -> thread) to the repo. When a player's app hits a crash that already has a thread,
+    the report goes into that thread instead of the channel. If posting into the thread
+    fails for any reason, it goes to the channel like before.
+  - Thread names keep a running count, e.g. "2x (2 PCs) - The app crashed while ...".
+  - The bot needs three more permissions in the report channel: Create Public Threads,
+    Send Messages in Threads and Manage Threads. Health tells you if they're missing.
+
+  Mark as fixed
+  - In Health, click a version's problem line > "Mark as fixed". It's stored on your PC
+    (publisher.ini [fixed]) as "fixed after vX" (the newest version that had it), the bot
+    says so in the thread and renames it "Fixed after vX".
+  - If that crash shows up in a newer version, Health shows "Came back" in red, the row
+    turns red, and the thread is renamed "Came back in vY" (and reopened).
+  - Click it again for "Not fixed after all" or "Open its thread in Discord".
+
+PUBLISHER UPDATE (no new player version): Test bot
+  Health has a "Test bot" button (on the setup screen and at the bottom of the
+  dashboard). It checks, one step at a time: the token, that the bot can see the
+  channel, that it can read old messages, and that "Message Content Intent" is on
+  (reports come through with text). Each failed step says what to fix.
+  Online status: while the publisher is open, the bot keeps a live connection to
+  Discord, so it shows as Online ("Watching crash reports"). Close the publisher and it
+  goes offline - something has to be running for a bot to be online. The dot on the
+  publisher's Health button is green while it's online. This connection doesn't read
+  or post anything; it uses no intents.
+
 NEW IN 1.19.0
   - Colorblind mode (Color tab): Off / Red-green / Blue-yellow / No color. Colors that
     are hard to see for that type are faded, and picking a mode switches the crosshair

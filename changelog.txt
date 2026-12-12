@@ -1,3 +1,12 @@
+v1.21  Safer updates
+If a new version turns out to be broken, your app goes back to the last good one by itself
+Crash reports point to the exact line of code, so crashes get fixed faster
+Testers: Updates shows what simplysoul wants you to test in each test build
+
+v1.20  Tester invites & crash tracking
+Got a tester invite code from simplysoul? Enter it in Updates (or the tray menu) to join the Q/A testers
+Crash reports are grouped by what went wrong, so simplysoul can see which crashes are new and which ones keep happening
+
 v1.19  Safe mode & colorblind mode
 Colorblind mode (Color tab): fades colors that are hard to see for red-green, blue-yellow or no color, and switches you to one that stands out
 Safe mode: hold Shift while opening the app (or tray > Restart in safe mode) to start with default settings if something's broken. Nothing is deleted

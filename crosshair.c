@@ -64,9 +64,17 @@ static int g_nudge_x, g_nudge_y; /* fine-tune: move the crosshair a few pixels (
 #define WM_REPORT_DONE (WM_APP + 3)
 #define WM_NEWS (WM_APP + 9)
 #define WM_TESTER_OK (WM_APP + 10)
+#define WM_INVITE_DONE (WM_APP + 62) /* wp: 1 joined, 0 wrong code, 2 expired, 3 no internet */
+#define WM_AUTOPAUSE (WM_APP + 63)   /* publisher: auto-pause check done (wp 1 = paused a version) */
 #define WM_SAVE_LATER (WM_APP + 11) /* save settings on the main thread */
 /* Safe mode (hold Shift while starting, or tray > Restart in safe mode): settings and keybinds start at
    the defaults and aren't saved over, so a broken settings file can't keep the app from working. */
+static char g_invite[40]; /* hash of the invite code this PC joined with (ini "tester_invite") */
+static wchar_t g_test_note[320]; /* testers: what simplysoul asked them to try in this test build ("" = nothing) */
+static int https_req(const wchar_t *method, const wchar_t *url, const wchar_t *hdrs, const void *body, DWORD blen, char **out, DWORD *outlen, DWORD max);
+static int updates_set(void);
+static int list_has(const char *txt, const char *key, char *rest, int cap);
+static void crash_key(const wchar_t *what, char out[9]);
 static int g_safe, g_safe_keep;
 #define SAFE_UNSAVED() (g_safe && !g_safe_keep)
 /* How long the app took to get the crosshair on screen (not counting the intro animation). */
@@ -324,6 +332,16 @@ static void load_pc_state(void) {
     g_stats = ini_get(L"usage_stats", 0) ? 1 : 0;
     g_tbuilds = ini_get(L"tester_builds", 1) ? 1 : 0;
     g_start_avg = ini_get(L"startup_avg", -1);
+    if (g_ini[0]) {
+        wchar_t nv[32] = L"";
+        GetPrivateProfileStringW(L"crosshair", L"test_note_ver", L"", nv, 32, g_ini);
+        if (!wcscmp(nv, VER_WSTR)) GetPrivateProfileStringW(L"crosshair", L"test_note", L"", g_test_note, 320, g_ini);
+    }
+    {
+        wchar_t w[40] = L"";
+        if (g_ini[0]) GetPrivateProfileStringW(L"crosshair", L"tester_invite", L"", w, 40, g_ini);
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, g_invite, sizeof(g_invite), NULL, NULL);
+    }
     g_is_tester = ini_get(L"was_tester", 0) ? 1 : 0; /* until the update check confirms it */
     if (g_ini[0]) GetPrivateProfileStringW(L"crosshair", L"tester_ok", L"", g_tester_ok, 24, g_ini);
     g_reports = clampi(ini_get(L"bug_reports", g_reports), 0, 2);
@@ -617,10 +635,42 @@ static int webhook_post_to(const wchar_t *hook, const char *report, DWORD rlen, 
     return ok;
 }
 
-typedef struct { char *report; DWORD len; char payload[14000]; int manual, kind; } SendJob;
+typedef struct { char *report; DWORD len; char payload[14000]; int manual, kind; char key[9]; } SendJob;
+/* crash-threads.txt in the repo: "<crash key> <Discord thread id>" per line, kept by the publisher.
+   A crash that already has a thread is posted into it, so the same crash doesn't pile up in the channel. */
+static const wchar_t *gh_raw(void);
+static int crash_thread_for(const char *key, char *tid, int cap) {
+    wchar_t url[400];
+    char *txt = NULL, rest[64];
+    FILETIME ft;
+    tid[0] = 0;
+    if (!key[0]) return 0;
+    GetSystemTimeAsFileTime(&ft);
+    wsprintfW(url, L"%s/%s/HEAD/crash-threads.txt?t=%lu%lu", gh_raw(), UPDATE_REPO, ft.dwHighDateTime, ft.dwLowDateTime / 10000);
+    int st = https_req(L"GET", url, L"Cache-Control: no-cache\r\n", NULL, 0, &txt, NULL, 256 * 1024);
+    if (st == 200 && txt && list_has(txt, key, rest, sizeof(rest))) {
+        const char *a = rest;
+        while (*a == ' ' || *a == '\t') a++;
+        int k = 0;
+        while (a[k] >= '0' && a[k] <= '9' && k < cap - 1) { tid[k] = a[k]; k++; }
+        tid[k] = 0;
+    }
+    free(txt);
+    return tid[0] != 0;
+}
 static DWORD WINAPI report_thread(LPVOID p) {
     SendJob *j = (SendJob *)p;
-    int ok = webhook_post_to(report_target(), j->report, j->len, "report.txt", "text/plain; charset=utf-8", j->payload);
+    int ok = 0;
+    char tid[32];
+    if (j->key[0] && updates_set() && crash_thread_for(j->key, tid, sizeof(tid))) { /* this crash has its own thread */
+        static wchar_t hook[700];
+        const wchar_t *t = report_target();
+        wsprintfW(hook, L"%s%sthread_id=%S", t, wcschr(t, L'?') ? L"&" : L"?", tid);
+        ok = webhook_post_to(hook, j->report, j->len, "report.txt", "text/plain; charset=utf-8", j->payload);
+        if (ok) log_info(L"bug report: went into the thread for this crash");
+        else log_info(L"bug report: couldn't post into the crash's thread, sending it to the channel");
+    }
+    if (!ok) ok = webhook_post_to(report_target(), j->report, j->len, "report.txt", "text/plain; charset=utf-8", j->payload);
     if (ok && j->kind < 2 && g_pendp[0]) DeleteFileW(g_pendp);
     if (ok) log_info(L"bug report sent (%s)", j->manual ? L"by user" : j->kind == 3 ? L"roblox crash" : L"automatic");
     else log_warn(L"bug report could not be sent (no internet, or the webhook was removed)");
@@ -768,8 +818,8 @@ static int report_send(int kind, const wchar_t *cat, const wchar_t *desc) {
     const char *title = kind == 0 ? "\xF0\x9F\x92\xA5 The app crashed" : kind == 1 ? "\xE2\x9A\xA0\xEF\xB8\x8F The app hit an error"
                       : kind == 2 ? "\xF0\x9F\x93\x9D Problem report from a player" : "\xF0\x9F\x8E\xAE Roblox crashed";
     int color = kind == 0 ? 0xE74C3C : kind == 1 ? 0xE67E22 : kind == 2 ? 0x3498DB : 0x9B59B6;
-    static wchar_t what[700], why[400], fix[400], before[600], line[400];
-    what[0] = why[0] = fix[0] = before[0] = 0;
+    static wchar_t what[700], why[400], fix[400], before[600], line[400], where[400];
+    what[0] = why[0] = fix[0] = before[0] = where[0] = 0;
     if (kind == 0) {
         log_last(L"CRASH:", line, 400);
         if (line[0]) lstrcpynW(what, line + (wcsncmp(line, L"CRASH: ", 7) ? 0 : 7), 700);
@@ -781,6 +831,8 @@ static int report_send(int kind, const wchar_t *cat, const wchar_t *desc) {
         if (line[0]) lstrcpynW(fix, line + 11, 400);
         log_last(L"CRASH before:", line, 400);
         if (line[0]) lstrcpynW(before, line + 14, 600);
+        log_last(L"CRASH where:", line, 400);
+        if (line[0]) lstrcpynW(where, line + 13, 400);
     } else if (kind == 1) {
         log_last(L"  ERROR  ", line, 400);
         explain_error(line, what, why, fix);
@@ -825,19 +877,32 @@ static int report_send(int kind, const wchar_t *cat, const wchar_t *desc) {
     if (!j->report) { free(j); return 0; }
     j->manual = kind == 2;
     j->kind = kind;
+    if ((kind == 0 || (kind == 1 && strcmp(tag, "Update undone (automatic)"))) && what[0]) crash_key(what, j->key);
     char *P = j->payload, id[24], ref[24];
     size_t cap = sizeof(j->payload) - 200;
     to_utf8(g_report_id, id, sizeof(id));
     to_utf8(g_last_ref, ref, sizeof(ref));
     /* the ping + one line (also what the optional relay checks) */
-    snprintf(P, cap, "{\"username\":\"Crosshair Overlay reports\",\"content\":\"%s%s%s**%s** \xE2\x80\xA2 v%s%s \xE2\x80\xA2 ref `%s`\",",
-             BUG_PING_USER_ID[0] ? "<@" : "", BUG_PING_USER_ID, BUG_PING_USER_ID[0] ? "> " : "", tag, VER_STR,
-             g_is_tester ? " \xE2\x80\xA2 \xF0\x9F\xA7\xAA tester" : "", ref);
+    {
+        char tn[300] = "";
+        if (g_is_tester && kind == 2 && g_test_note[0]) { /* a tester's problem report: what they were asked to test */
+            char u[200], q[260];
+            WideCharToMultiByte(CP_UTF8, 0, g_test_note, -1, u, 120, NULL, NULL);
+            u[119] = 0;
+            snprintf(q, sizeof(q), " \xE2\x80\xA2 tested: \"%s\"", u);
+            tn[0] = 0;
+            json_cat(tn, sizeof(tn), q);
+        }
+        snprintf(P, cap, "{\"username\":\"Crosshair Overlay reports\",\"content\":\"%s%s%s**%s** \xE2\x80\xA2 v%s%s \xE2\x80\xA2 ref `%s`%s\",",
+                 BUG_PING_USER_ID[0] ? "<@" : "", BUG_PING_USER_ID, BUG_PING_USER_ID[0] ? "> " : "", tag, VER_STR,
+                 g_is_tester ? " \xE2\x80\xA2 \xF0\x9F\xA7\xAA tester" : "", ref, tn);
+    }
     /* the card */
     {
         static wchar_t d[2600];
         d[0] = 0;
         if (what[0]) { lstrcatW(d, L"**What happened**\n"); lstrcatW(d, what); }
+        if (where[0]) { lstrcatW(d, L"\n\n**Where in the code**\n`"); lstrcatW(d, where); lstrcatW(d, L"`"); }
         if (why[0]) { lstrcatW(d, kind == 3 ? L"\n\n**Likely cause**\n" : L"\n\n**Why**\n"); lstrcatW(d, why); }
         if (fix[0]) { lstrcatW(d, L"\n\n**What to try**\n"); lstrcatW(d, fix); }
         if (cat && cat[0]) { lstrcatW(d, d[0] ? L"\n\n**The player says**\n" : L"**The player says**\n"); lstrcatW(d, cat); }
@@ -861,7 +926,8 @@ static int report_send(int kind, const wchar_t *cat, const wchar_t *desc) {
         json_field(P, cap, kind == 2 ? "What they did before" : "Before it happened", before, 0);
         report_fields(P, cap);
         n = strlen(P);
-        snprintf(P + n, cap - n, "],\"footer\":{\"text\":\"report.txt has the full log and settings \xE2\x80\xA2 install id %s\"}}],", id);
+        snprintf(P + n, cap - n, "],\"footer\":{\"text\":\"report.txt has the full log and settings \xE2\x80\xA2 install id %s%s%s\"}}],", id,
+                 j->key[0] ? " \xE2\x80\xA2 crash key " : "", j->key);
     }
     /* only the developer can be pinged - "@everyone" typed in a report does nothing */
     size_t n = strlen(P);
@@ -1114,6 +1180,84 @@ static int tester_hash(const char *id, char out[40]) {
     }
     return ok;
 }
+/* Invite codes ("K7QM-2XPA-9HDR"): the public file only holds "i1-" + a slow one-way hash of the code, so the
+   code can't be read out of it. Dashes, spaces and case don't matter. */
+static const char INVITE_ABC[] = "23456789ABCDEFGHJKMNPQRSTVWXYZ"; /* no 0/O, 1/I/L, U */
+static int invite_norm(const char *in, char out[16]) {
+    int n = 0;
+    for (; *in && n < 15; in++) {
+        char c = (char)toupper((unsigned char)*in);
+        if (c == '-' || c == ' ' || c == '\t') continue;
+        if (!strchr(INVITE_ABC, c)) return 0;
+        out[n++] = c;
+    }
+    out[n] = 0;
+    return n == 12;
+}
+static int invite_hash(const char *code, char out[40]) {
+    static const char salt[] = "CrosshairOverlay/invites/v1";
+    char nc[16];
+    BYTE d[12];
+    BCRYPT_ALG_HANDLE alg = NULL;
+    int ok = 0;
+    out[0] = 0;
+    if (!invite_norm(code, nc)) return 0;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+        if (BCryptDeriveKeyPBKDF2(alg, (PUCHAR)nc, 12, (PUCHAR)salt, (ULONG)strlen(salt), 200000, d, sizeof(d), 0) == 0) {
+            strcpy(out, "i1-");
+            for (int i = 0; i < 12; i++) snprintf(out + 3 + i * 2, 3, "%02x", d[i]);
+            ok = 1;
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    SecureZeroMemory(nc, sizeof(nc));
+    return ok;
+}
+/* "yyyy-mm-dd" of today (UTC), and whether an invite line's date has passed */
+static void today_ymd(char out[11]) {
+    SYSTEMTIME t;
+    GetSystemTime(&t);
+    snprintf(out, 11, "%04d-%02d-%02d", t.wYear, t.wMonth, t.wDay);
+}
+/* Finds `key` at the start of a line in a list file. Returns the rest of that line (up to the newline) in rest. */
+static int list_has(const char *txt, const char *key, char *rest, int cap) {
+    size_t M = strlen(key);
+    if (rest && cap) rest[0] = 0;
+    if (!M || !txt) return 0;
+    for (const char *l = txt; l && *l;) {
+        const char *e = strchr(l, '\n');
+        while (*l == ' ' || *l == '\t') l++;
+        if (*l != '#' && !_strnicmp(l, key, M) && (l[M] == 0 || l[M] == ' ' || l[M] == '\t' || l[M] == '\r' || l[M] == '\n' || l[M] == '#')) {
+            if (rest && cap) {
+                const char *a = l + M;
+                int k = 0;
+                while (*a && *a != '\n' && *a != '\r' && k < cap - 1) rest[k++] = *a++;
+                rest[k] = 0;
+            }
+            return 1;
+        }
+        l = e ? e + 1 : NULL;
+    }
+    return 0;
+}
+/* an invite line "i1-... 2026-11-23 # ...": still good today? */
+static int invite_valid(const char *rest) {
+    char d[11] = "", t[11];
+    const char *a = rest;
+    while (*a == ' ' || *a == '\t') a++;
+    if (strlen(a) >= 10 && a[4] == '-' && a[7] == '-') { memcpy(d, a, 10); d[10] = 0; }
+    today_ymd(t);
+    return !d[0] || strcmp(t, d) <= 0;
+}
+/* Crash "fingerprint": the same crash (same plain-English reason) always gets the same 8-character key,
+   on every PC and every version, so reports of it can be grouped. */
+static void crash_key(const wchar_t *what, char out[9]) {
+    char u[1400];
+    WideCharToMultiByte(CP_UTF8, 0, what ? what : L"", -1, u, sizeof(u), NULL, NULL);
+    DWORD h = 2166136261u;
+    for (const unsigned char *c = (const unsigned char *)u; *c; c++) { h ^= *c; h *= 16777619u; }
+    snprintf(out, 9, "%08lx", (unsigned long)h);
+}
 static __attribute__((unused)) int is_hex8(const char *a) { /* exactly 8 hex digits, then end / space */
     for (int i = 0; i < 8; i++) if (!isxdigit((unsigned char)a[i])) return 0;
     return !a[8] || a[8] == ' ' || a[8] == '\t' || a[8] == '\r' || a[8] == '\n' || a[8] == '#';
@@ -1337,6 +1481,10 @@ static int tester_check(void) {
             if (M && !_strnicmp(l, myh, M) && (l[M] == 0 || l[M] == ' ' || l[M] == '\t' || l[M] == '\r' || l[M] == '\n' || l[M] == '#')) { yes = 1; break; }
             l = e ? e + 1 : NULL;
         }
+    if (!yes && st == 200 && txt && g_invite[0]) { /* joined with an invite code the publisher hasn't swapped for this PC's ID yet */
+        char rest[200];
+        if (list_has(txt, g_invite, rest, sizeof(rest)) && invite_valid(rest)) yes = 1;
+    }
     free(txt);
     if (st == 200 && yes != g_is_tester) log_info(yes ? L"update: this PC is a beta tester" : L"update: this PC is not a beta tester");
     if (st == 200 && InterlockedExchange(&g_is_tester, yes) != yes && g_host) PostMessageW(g_host, WM_SAVE_LATER, 0, 0);
@@ -1450,6 +1598,7 @@ static DWORD WINAPI tester_ok_thread(LPVOID p) {
     win_version(wv);
     to_utf8(g_report_id, id, sizeof(id));
     wsprintfW(line, L"\x2705 **Tester: looks good** \x2022 v" VER_WSTR L" \x2022 %s \x2022 id `%S`", wv, id);
+    if (g_test_note[0]) { wchar_t a[200]; _snwprintf(a, 200, L" \x2022 tested: \"%.120s\"", g_test_note); a[199] = 0; if (lstrlenW(line) + lstrlenW(a) < 400) lstrcatW(line, a); }
     to_utf8(line, u, sizeof(u));
     strcpy(payload, "{\"username\":\"Crosshair Overlay reports\",\"content\":\"");
     json_cat(payload, sizeof(payload) - 60, u);
@@ -1461,6 +1610,23 @@ static DWORD WINAPI tester_ok_thread(LPVOID p) {
 }
 
 /* Background check (+ download). manual = from the "Check now" button. Testers also get pre-releases. */
+/* pulled.txt in the repo: versions simplysoul paused (by hand or the publisher's auto-pause). Nobody installs
+   them, and apps already on one go back to the newest version that isn't paused. */
+static char *pulled_fetch(void) {
+    wchar_t url[400];
+    char *txt = NULL;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    wsprintfW(url, L"%s/%s/HEAD/pulled.txt?t=%lu%lu", gh_raw(), UPDATE_REPO, ft.dwHighDateTime, ft.dwLowDateTime / 10000);
+    if (https_req(L"GET", url, L"Cache-Control: no-cache\r\n", NULL, 0, &txt, NULL, 64 * 1024) != 200) { free(txt); txt = NULL; }
+    return txt;
+}
+static int is_pulled(const char *pulled, const char *tag) {
+    char k[40];
+    if (!pulled || !tag || !tag[0]) return 0;
+    snprintf(k, sizeof(k), "v%s", tag[0] == 'v' || tag[0] == 'V' ? tag + 1 : tag);
+    return list_has(pulled, k, NULL, 0);
+}
 static DWORD WINAPI update_thread(LPVOID p) {
     int manual = (int)(INT_PTR)p, state = UPD_FAILED;
     wchar_t url[600], dl[1100], dir[MAX_PATH], part[MAX_PATH + 8], fin[MAX_PATH];
@@ -1472,6 +1638,8 @@ static DWORD WINAPI update_thread(LPVOID p) {
     if (g_host) PostMessageW(g_host, WM_UPDATE_DONE, (WPARAM)manual, UPD_CHECKING);
     int tester = tester_check() && g_tbuilds;
     stats_maybe_send(0); /* (announcements have their own thread now) */
+    char *pulled = pulled_fetch();
+    int me_pulled = is_pulled(pulled, VER_STR);
     if (tester) wsprintfW(url, L"%s/repos/%s/releases?per_page=20", gh_api(), UPDATE_REPO);
     else wsprintfW(url, L"%s/repos/%s/releases/latest", gh_api(), UPDATE_REPO);
     int st = https_req(L"GET", url, L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
@@ -1486,7 +1654,7 @@ static DWORD WINAPI update_thread(LPVOID p) {
             char t[64];
             int v[3];
             const char *next = strstr(k, "\"tag_name\"");
-            if (jstr(k, t, sizeof(t)) && ver_parse(t, v) && (!tag[0] || ver_cmp(v, best) > 0)) {
+            if (jstr(k, t, sizeof(t)) && ver_parse(t, v) && !is_pulled(pulled, t) && (!tag[0] || ver_cmp(v, best) > 0)) {
                 memcpy(best, v, sizeof(v));
                 strcpy(tag, t);
                 rs = k;
@@ -1497,7 +1665,39 @@ static DWORD WINAPI update_thread(LPVOID p) {
         }
         if (!tag[0]) { log_warn(L"update check: no release found"); goto done; }
     }
-    if (!ver_newer_than_me(tag)) { state = UPD_LATEST; goto done; }
+    if (tester) { /* "Please test" note on this PC's own version (the newest test build) */
+        int a[3], b[3] = {VER_MAJOR, VER_MINOR, VER_PATCH};
+        for (const char *k = js; (k = jkey(k, NULL, "tag_name"));) { /* find this PC's version among the releases */
+            char t[64];
+            const char *next = strstr(k, "\"tag_name\"");
+            if (jstr(k, t, sizeof(t)) && ver_parse(t, a) && !ver_cmp(a, b)) {
+                static char body[6000], note[700];
+                note[0] = body[0] = 0;
+                const char *bk = jkey(k, next, "body"); /* GitHub lists a release's body after its tag_name */
+                if (bk) jstr(bk, body, sizeof(body));
+                const char *m = strstr(body, "<!-- please-test: ");
+                if (m) { m += 18; int n = 0; while (*m && strncmp(m, " -->", 4) && n < 690) note[n++] = *m++; note[n] = 0; }
+                wchar_t w[320] = L"";
+                MultiByteToWideChar(CP_UTF8, 0, note, -1, w, 320);
+                w[319] = 0;
+                if (wcscmp(w, g_test_note)) {
+                    lstrcpynW(g_test_note, w, 320);
+                    if (g_ini[0]) { WritePrivateProfileStringW(L"crosshair", L"test_note", w[0] ? w : NULL, g_ini); WritePrivateProfileStringW(L"crosshair", L"test_note_ver", w[0] ? VER_WSTR : NULL, g_ini); }
+                    if (w[0]) log_info(L"tester: simplysoul asks to test: %s", w);
+                }
+                break;
+            }
+            if (!next) break;
+            k = next;
+        }
+    }
+    if (is_pulled(pulled, tag)) { log_info(L"update: %S is paused by simplysoul, not installing it", tag); state = UPD_LATEST; goto done; }
+    if (!ver_newer_than_me(tag)) {
+        int a[3], b[3] = {VER_MAJOR, VER_MINOR, VER_PATCH};
+        if (me_pulled && ver_parse(tag, a) && ver_cmp(a, b) < 0) /* this version was paused: go back */
+            log_info(L"update: v" VER_WSTR L" was paused by simplysoul, going back to %S", tag);
+        else { state = UPD_LATEST; goto done; }
+    }
     {
         int a[3], b[3];
         char sk[32];
@@ -1560,6 +1760,7 @@ static DWORD WINAPI update_thread(LPVOID p) {
 done:
     free(js);
     free(bin);
+    free(pulled);
     InterlockedExchange(&g_upd_state, state);
     InterlockedExchange(&g_upd_busy, 0);
     if (g_host) PostMessageW(g_host, WM_UPDATE_DONE, (WPARAM)manual, state);
@@ -1786,7 +1987,8 @@ static int last_published(char *out, int cap) {
     return 1;
 }
 
-typedef struct { wchar_t exe[MAX_PATH]; char ver[32]; char notes[4000]; HWND notify; int chan, ping; } PubJob; /* chan 1 = testers only */
+typedef struct { wchar_t exe[MAX_PATH]; char ver[32]; char notes[4000]; char testnote[400]; HWND notify; int chan, ping; } PubJob; /* chan 1 = testers only */
+static void pulled_remove(const char *ver);
 static wchar_t g_pub_msg[400];
 static volatile LONG g_pub_busy;
 static void pub_say(PubJob *j, int done, const wchar_t *fmt, ...) {
@@ -1941,6 +2143,11 @@ static DWORD WINAPI publish_thread(LPVOID p) {
                      gnotes[0] ? "" : "Bug fixes and improvements.", repo8, j->ver,
                      src_commit[0] ? " \xE2\x80\xA2 the full source for this version is in \"Source code\" below." : "");
             json_cat(body, 11900, gnotes);
+            if (testers && j->testnote[0]) { /* what testers should try: shown in their app (the comment is what the app reads) */
+                char tn[1000];
+                snprintf(tn, sizeof(tn), "\n\n**Please test:** %s\n<!-- please-test: %s -->", j->testnote, j->testnote);
+                json_cat(body, 11900, tn);
+            }
             json_cat(body, 11900, more);
         }
         strcat(body, "\"}");
@@ -1966,6 +2173,23 @@ static DWORD WINAPI publish_thread(LPVOID p) {
                     int s3 = https_req(L"PATCH", url, hdr, pb, (DWORD)strlen(pb), &r3, NULL, 1024 * 1024);
                     free(r3);
                     if (s3 == 200) promoted = !testers;
+                    if (s3 == 200 && testers && j->testnote[0]) { /* resending to testers with a new note: put it in the release text */
+                        char *bj = NULL, oldb[6000] = "", nb[8000];
+                        free(bj);
+                        jstr(jkey(js, NULL, "body"), oldb, sizeof(oldb));
+                        char *cut = strstr(oldb, "\n\n**Please test:**");
+                        if (cut) *cut = 0;
+                        snprintf(nb, sizeof(nb), "%s\n\n**Please test:** %s\n<!-- please-test: %s -->", oldb, j->testnote, j->testnote);
+                        char *pb2 = (char *)malloc(20000);
+                        if (pb2) {
+                            strcpy(pb2, "{\"body\":\"");
+                            json_cat(pb2, 19900, nb);
+                            strcat(pb2, "\"}");
+                            https_req(L"PATCH", url, hdr, pb2, (DWORD)strlen(pb2), &bj, NULL, 1024 * 1024);
+                            free(bj);
+                            free(pb2);
+                        }
+                    }
                     else log_warn(L"publish: couldn't change the release (HTTP %d)", s3);
                 }
                 st = 201;
@@ -2034,6 +2258,7 @@ static DWORD WINAPI publish_thread(LPVOID p) {
                   gh_ok == 1 ? L"  github" : L"", testers ? L"  testers" : L"");
         if (lp[0]) append_utf8(lp, line);
         log_info(L"published v%S (%s, discord %d, github %d)", j->ver, testers ? L"testers" : L"everyone", dc_ok, gh_ok);
+        if (!testers && gh_ok == 1) pulled_remove(j->ver);
     }
     if (testers) {
         if (gh_ok == 1) pub_say(j, 2, L"v%S is out to your testers (GitHub pre-release). Their apps update within a few hours, or right away from Updates > Check now.", j->ver);
@@ -3330,6 +3555,48 @@ static int sym_lookup(ULONG_PTR rva, char *name, int cap, ULONG_PTR *off) {
     *off = rva - best;
     return 1;
 }
+/* the line of crosshair.c an address in the exe came from (lines.bin), 0 = unknown.
+   fstart = where its function starts: a line found before that belongs to another function, so it's not used. */
+static int line_lookup(ULONG_PTR rva, ULONG_PTR fstart) {
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(16), (LPCWSTR)RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
+    DWORD sz = r ? SizeofResource(NULL, r) : 0;
+    const unsigned char *d = g ? (const unsigned char *)LockResource(g) : NULL;
+    if (!d || sz < 4 || memcmp(d, "LN1\n", 4)) return 0;
+    ULONG_PTR a = 0, best_a = 0;
+    long long ln = 0;
+    int best = 0;
+    for (DWORD i = 4; i < sz;) {
+        unsigned long long v[2] = {0, 0};
+        for (int k = 0; k < 2; k++) {
+            int sh = 0;
+            while (i < sz) {
+                unsigned char b = d[i++];
+                v[k] |= (unsigned long long)(b & 0x7F) << sh;
+                sh += 7;
+                if (!(b & 0x80)) break;
+            }
+        }
+        a += (ULONG_PTR)v[0];
+        ln += (long long)(v[1] >> 1) ^ -(long long)(v[1] & 1);
+        if (a > rva) break;
+        best_a = a;
+        best = (int)ln;
+    }
+    return best_a >= fstart ? best : 0;
+}
+/* "line 4120 (render_shape)" for one stack frame, or just the function */
+static void frame_where(ULONG_PTR rva, wchar_t *out, int cap) {
+    char f[80];
+    ULONG_PTR o = 0;
+    out[0] = 0;
+    if (!sym_lookup(rva, f, sizeof(f), &o)) return;
+    /* the return address of a caller points just after the call: look one byte back */
+    int ln = line_lookup(rva ? rva - (o ? 1 : 0) : rva, rva - o);
+    if (ln) _snwprintf(out, cap, L"line %d (%S)", ln, f);
+    else _snwprintf(out, cap, L"%S", f);
+    out[cap - 1] = 0;
+}
 /* which part of the app a function belongs to, in words */
 static const wchar_t *func_area(const char *f) {
     static const struct { const char *pre; const wchar_t *area; } A[] = {
@@ -3486,6 +3753,22 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *e) {
             if (before[0]) log_warn(L"CRASH before: %s", before);
             log_warn(L"CRASH fix: %s", fix ? fix : !inexe && !dllwhat ? L"Another program's code crashed inside this app. Note which programs you run (overlays, antivirus, RGB/audio tools) and tell simplysoul."
                                                                      : L"This is a bug in the app. simplysoul has what's needed to fix it.");
+            if (nf) { /* where in the source: "crosshair.c line 4120 (render_shape), called from line 3001 (ui_paint) < ..." */
+                static wchar_t wh[400];
+                wchar_t one[120];
+                frame_where(fr[0], one, 120);
+                if (one[0] && wcsstr(one, L"line ")) {
+                    _snwprintf(wh, 400, L"crosshair.c %s", one);
+                    for (int i = 1; i < nf && i < 4; i++) {
+                        frame_where(fr[i], one, 120);
+                        if (!one[0]) break;
+                        if (lstrlenW(wh) + lstrlenW(one) > 380) break;
+                        lstrcatW(wh, i == 1 ? L", called from " : L" < ");
+                        lstrcatW(wh, one);
+                    }
+                    log_warn(L"CRASH where: %s", wh);
+                }
+            }
             log_warn(L"CRASH detail: exception 0x%08lx at %s+0x%lx, stack %s", (unsigned long)code, inexe ? L"exe" : (modn[0] ? modn : L"?"),
                      (unsigned long)(inexe ? addr - base : 0), chain[0] ? chain : L"-");
             if (g_pendp[0]) { DeleteFileW(g_pendp); append_utf8(g_pendp, L"crash"); }
@@ -5683,6 +5966,213 @@ static void report_dialog(int cat) {
     SetFocus(cat >= 0 ? g_redit : g_rdlg);
 }
 
+
+static void ui_redraw(void);
+/* ================= "Tester invite code" window ================= */
+/* simplysoul makes a one-time code in the publisher; typing it here makes this PC a Q/A tester. */
+#define IV_W 460
+#define IV_H 300
+static HWND g_ivdlg, g_ivedit, g_ivowner;
+static RECT g_ivbox, g_ivjoin, g_ivcancel;
+static int g_ivhov = -1, g_ivbusy, g_ivwarn, g_ivowner_cap;
+static wchar_t g_ivstatus[200];
+static DWORD WINAPI invite_thread(LPVOID p) {
+    char *code = (char *)p, h[40], *txt = NULL, rest[200];
+    wchar_t url[400];
+    int res = 0;
+    if (!invite_hash(code, h)) { free(code); if (g_ivdlg) PostMessageW(g_ivdlg, WM_INVITE_DONE, 0, 0); return 0; }
+    SecureZeroMemory(code, strlen(code));
+    free(code);
+    wsprintfW(url, L"%s/repos/%s/contents/testers.txt", gh_api(), UPDATE_REPO);
+    int st = https_req(L"GET", url, L"Accept: application/vnd.github.raw+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n", NULL, 0, &txt, NULL, 256 * 1024);
+    if (st != 200 && st != 404) {
+        free(txt);
+        txt = NULL;
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        wsprintfW(url, L"%s/%s/HEAD/testers.txt?t=%lu%lu", gh_raw(), UPDATE_REPO, ft.dwHighDateTime, ft.dwLowDateTime / 10000);
+        st = https_req(L"GET", url, L"Cache-Control: no-cache\r\n", NULL, 0, &txt, NULL, 256 * 1024);
+    }
+    if (st != 200 && st != 404) res = 3;
+    else if (st == 200 && txt && list_has(txt, h, rest, sizeof(rest))) res = invite_valid(rest) ? 1 : 2;
+    free(txt);
+    if (res == 1) {
+        lstrcpynA(g_invite, h, sizeof(g_invite));
+        if (g_ini[0]) { wchar_t w[40]; MultiByteToWideChar(CP_UTF8, 0, h, -1, w, 40); WritePrivateProfileStringW(L"crosshair", L"tester_invite", w, g_ini); }
+        InterlockedExchange(&g_is_tester, 1);
+        /* tell the publisher, so it can swap the code for this PC's ID (that's what makes the code one-time) */
+        char u[400], payload[700], id[24], h13[16];
+        to_utf8(g_report_id, id, sizeof(id));
+        lstrcpynA(h13, h, 14);
+        snprintf(u, sizeof(u), "\xF0\x9F\x8E\x9F\xEF\xB8\x8F **Tester invite used** \xE2\x80\xA2 v%s \xE2\x80\xA2 id `%s` \xE2\x80\xA2 code `%s`", VER_STR, id, h13);
+        strcpy(payload, "{\"username\":\"Crosshair Overlay reports\",\"content\":\"");
+        json_cat(payload, sizeof(payload) - 60, u);
+        strcat(payload, "\",\"allowed_mentions\":{\"parse\":[]}}");
+        if (!webhook_post_json(report_target(), payload)) log_warn(L"tester: joined, but couldn't tell simplysoul (it'll still work until the code expires)");
+        log_info(L"tester: joined with an invite code");
+        if (g_host) PostMessageW(g_host, WM_SAVE_LATER, 0, 0);
+    } else log_info(res == 2 ? L"tester: invite code has expired" : res == 3 ? L"tester: couldn't check the invite code (no internet?)" : L"tester: wrong invite code");
+    if (g_ivdlg) PostMessageW(g_ivdlg, WM_INVITE_DONE, res, 0);
+    return 0;
+}
+static void iv_paint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(h, &ps);
+    RECT cr;
+    GetClientRect(h, &cr);
+    HDC dc = CreateCompatibleDC(wdc);
+    HBITMAP bm = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+    HGDIOBJ obm = SelectObject(dc, bm);
+    HBRUSH bg = CreateSolidBrush(C_BG);
+    FillRect(dc, &cr, bg);
+    DeleteObject(bg);
+    SetBkMode(dc, TRANSPARENT);
+    int pad = dpx(26), w = cr.right;
+    rd_text(dc, pad, dpx(20), w - pad, dpx(52), L"Join the testers", F_HEAD, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    rd_text(dc, pad, dpx(56), w - pad, dpx(100), L"Type the invite code simplysoul sent you. Testers get new versions early and can tell simplysoul if something's wrong.",
+            F_SMALL, C_MUTED, DT_LEFT | DT_WORDBREAK);
+    if (!g_is_tester) rd_rrect(dc, &g_ivbox, dpx(10), C_CARD, GetFocus() == g_ivedit ? C_ACCENT : C_BORDER);
+    if (g_ivstatus[0]) rd_text(dc, pad, g_is_tester ? g_ivbox.top : g_ivbox.bottom + dpx(10), w - pad, g_ivbox.bottom + dpx(50), g_ivstatus, F_SMALL, g_ivwarn ? C_WARN : C_ACCLT, DT_LEFT | DT_WORDBREAK);
+    rd_rrect(dc, &g_ivcancel, dpx(16), g_ivhov == 2 ? C_HOVER : C_CARD, C_BORDER);
+    rd_text(dc, g_ivcancel.left, g_ivcancel.top, g_ivcancel.right, g_ivcancel.bottom, g_is_tester ? L"Close" : L"Cancel", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!g_is_tester) {
+        COLORREF jc = g_ivbusy ? C_TRACK : g_ivhov == 1 ? C_ACCHI : C_ACCENT;
+        rd_rrect(dc, &g_ivjoin, dpx(16), jc, jc);
+        rd_text(dc, g_ivjoin.left, g_ivjoin.top, g_ivjoin.right, g_ivjoin.bottom, g_ivbusy ? L"Checking..." : L"Join", F_BOLD, g_ivbusy ? C_MUTED : C_ONACC, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    { HBRUSH b = CreateSolidBrush(C_BORDER); FrameRect(dc, &cr, b); DeleteObject(b); }
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, obm);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    EndPaint(h, &ps);
+}
+static int iv_hit(int x, int y) {
+    POINT p = {x, y};
+    if (!g_is_tester && PtInRect(&g_ivjoin, p)) return 1;
+    if (PtInRect(&g_ivcancel, p)) return 2;
+    return -1;
+}
+static void iv_join(void) {
+    if (g_ivbusy || g_is_tester) return;
+    wchar_t w[40];
+    char a[40], nc[16];
+    GetWindowTextW(g_ivedit, w, 40);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, a, sizeof(a), NULL, NULL);
+    if (!invite_norm(a, nc)) {
+        wcscpy(g_ivstatus, L"That doesn't look right. Codes are 12 letters and numbers like K7QM-2XPA-9HDR (they never use 0, O, 1, I or L).");
+        g_ivwarn = 1;
+        InvalidateRect(g_ivdlg, NULL, FALSE);
+        return;
+    }
+    char *copy = _strdup(a);
+    SecureZeroMemory(a, sizeof(a));
+    g_ivbusy = 1;
+    g_ivstatus[0] = 0;
+    InvalidateRect(g_ivdlg, NULL, FALSE);
+    HANDLE t = copy ? CreateThread(NULL, 0, invite_thread, copy, 0, NULL) : NULL;
+    if (t) CloseHandle(t); else { free(copy); g_ivbusy = 0; }
+}
+static LRESULT CALLBACK iv_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: iv_paint(h); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, C_TEXT);
+        SetBkColor((HDC)wp, C_CARD);
+        return (LRESULT)g_rcardbr;
+    case WM_NCHITTEST: {
+        POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(h, &p);
+        LRESULT r = DefWindowProcW(h, msg, wp, lp);
+        return r == HTCLIENT && iv_hit(p.x, p.y) < 0 && !PtInRect(&g_ivbox, p) ? HTCAPTION : r;
+    }
+    case WM_MOUSEMOVE: {
+        int hv = iv_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (hv != g_ivhov) { g_ivhov = hv; InvalidateRect(h, NULL, FALSE); }
+        TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE: if (g_ivhov != -1) { g_ivhov = -1; InvalidateRect(h, NULL, FALSE); } return 0;
+    case WM_LBUTTONDOWN: {
+        int k = iv_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (k == 1) iv_join();
+        else if (k == 2) DestroyWindow(h);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_INVITE_DONE:
+        g_ivbusy = 0;
+        g_ivwarn = wp != 1;
+        wcscpy(g_ivstatus, wp == 1 ? L"You're a tester now! You'll get test builds from the next update, and Updates has tester buttons."
+                         : wp == 2 ? L"That code has expired. Ask simplysoul for a new one."
+                         : wp == 3 ? L"Couldn't check the code. Are you online? Try again in a minute."
+                                   : L"That code doesn't work. Check it for typos, or ask simplysoul for a new one (each code works once).");
+        if (wp == 1) { ShowWindow(g_ivedit, SW_HIDE); crumb(L"joined the testers with an invite code"); ui_redraw(); }
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_KEYDOWN: if (wp == VK_ESCAPE) DestroyWindow(h); return 0;
+    case WM_DESTROY:
+        if (g_ivowner) { EnableWindow(g_ivowner, TRUE); g_capture = g_ivowner_cap; SetForegroundWindow(g_ivowner); }
+        if (g_rcardbr && !g_rdlg) { DeleteObject(g_rcardbr); g_rcardbr = NULL; }
+        g_ivdlg = g_ivedit = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+static LRESULT CALLBACK iv_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
+    (void)id; (void)ref;
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) { iv_join(); return 0; }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { DestroyWindow(g_ivdlg); return 0; }
+    if (msg == WM_CHAR && (wp == L'\r' || wp == 27)) return 0;
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static void invite_dialog(void) {
+    static int registered;
+    if (g_ivdlg) { SetForegroundWindow(g_ivdlg); return; }
+    crumb(L"opened Join the testers");
+    if (!registered) {
+        WNDCLASSW wc = {0};
+        wc.lpfnWndProc = iv_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"CrosshairInvite";
+        wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.style = CS_DROPSHADOW;
+        registered = RegisterClassW(&wc) != 0;
+    }
+    int w = dpx(IV_W), hh = dpx(IV_H), pad = dpx(26);
+    SetRect(&g_ivbox, pad, dpx(110), w - pad, dpx(152));
+    SetRect(&g_ivjoin, w - pad - dpx(130), hh - dpx(60), w - pad, hh - dpx(22));
+    SetRect(&g_ivcancel, g_ivjoin.left - dpx(120), g_ivjoin.top, g_ivjoin.left - dpx(10), g_ivjoin.bottom);
+    g_ivstatus[0] = 0;
+    g_ivwarn = g_ivbusy = 0;
+    g_ivhov = -1;
+    g_ivowner = g_keydlg;
+    RECT wa;
+    SetRect(&wa, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if (g_ivowner) GetWindowRect(g_ivowner, &wa);
+    g_ivdlg = CreateWindowExW(WS_EX_TOPMOST | (g_ivowner ? 0 : WS_EX_APPWINDOW), L"CrosshairInvite", L"Join the testers", WS_POPUP | WS_SYSMENU,
+                              wa.left + (wa.right - wa.left - w) / 2, wa.top + (wa.bottom - wa.top - hh) / 2, w, hh, g_ivowner, NULL,
+                              GetModuleHandleW(NULL), NULL);
+    if (!g_ivdlg) return;
+    if (!g_rcardbr) g_rcardbr = CreateSolidBrush(C_CARD);
+    g_ivedit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_UPPERCASE, g_ivbox.left + dpx(12), g_ivbox.top + dpx(10),
+                               g_ivbox.right - g_ivbox.left - dpx(24), dpx(24), g_ivdlg, NULL, GetModuleHandleW(NULL), NULL);
+    SendMessageW(g_ivedit, WM_SETFONT, (WPARAM)F_TEXT, TRUE);
+    SendMessageW(g_ivedit, EM_SETLIMITTEXT, 20, 0);
+    SetWindowSubclass(g_ivedit, iv_edit_proc, 1, 0);
+    if (g_is_tester) { ShowWindow(g_ivedit, SW_HIDE); wcscpy(g_ivstatus, L"This PC is already a tester."); }
+    ui_dwm(g_ivdlg);
+    if (g_ivowner) { g_ivowner_cap = g_capture; g_capture = -2; EnableWindow(g_ivowner, FALSE); }
+    if (g_cursor_hidden) restore_cursor();
+    ShowWindow(g_ivdlg, SW_SHOWNORMAL);
+    SetForegroundWindow(g_ivdlg);
+    SetFocus(g_ivedit);
+}
 /* ================= "What's new" window (after an update) ================= */
 /* Shows the release notes built into this exe (resource 12). */
 #define WN_W 520
@@ -5810,7 +6300,7 @@ static void whatsnew_dialog(void) {
    and publishes it to GitHub (auto-updates) and Discord (release channel). */
 #define PD_W 640
 #define PD_H 700
-enum { PH_NONE = -1, PH_CHOOSE = 1, PH_CLOSE, PH_PUBLISH, PH_TESTERS, PH_NEWS, PH_CHAN0, PH_CHAN1, PH_PING, PH_HISTORY, PH_HEALTH };
+enum { PH_NONE = -1, PH_CHOOSE = 1, PH_CLOSE, PH_PUBLISH, PH_TESTERS, PH_NEWS, PH_CHAN0, PH_CHAN1, PH_PING, PH_HISTORY, PH_HEALTH, PH_WHAT };
 static HWND g_pnotes, g_phook, g_ptok, g_powner;
 static int g_phov = PH_NONE, g_powner_cap, g_pdone, g_pwarn;
 static RECT g_pchoose, g_pclose, g_ppub, g_pnotesbox, g_phookbox, g_ptokbox, g_pexebox, g_ptesters, g_pnews, g_phist, g_phealth, g_pchan[2];
@@ -5818,11 +6308,13 @@ static int g_pchan_sel; /* 0 everyone, 1 testers only */
 static void testers_dialog(void);
 static void history_dialog(void);
 static void health_dialog(void);
+static const wchar_t *gw_label(COLORREF *col);
 static int g_tkind;
 static HWND g_tdlg;
 static void set_dpi_aware(void);
 static int g_pping = 1; /* ping the release role (remembered in publisher.ini) */
-static RECT g_ppingr;
+static RECT g_ppingr, g_ptestnbox, g_pwhat;
+static HWND g_ptestn; /* "Please test" (test builds) */
 static wchar_t g_pexe[MAX_PATH], g_pstatus[400];
 static char g_pver[32];
 static HBRUSH g_pcardbr;
@@ -5841,6 +6333,8 @@ static void pd_layout(void) {
     SetRect(&g_phist, g_pnews.right + dpx(8), dpx(PD_H - 64), g_pnews.right + dpx(8) + dpx(84), dpx(PD_H - 24));
     SetRect(&g_phealth, w - pad - dpx(112), dpx(20), w - pad, dpx(52)); /* top-right, next to the title */
     SetRect(&g_ppingr, pad, dpx(392), pad + dpx(330), dpx(416));
+    SetRect(&g_ptestnbox, pad + dpx(110), dpx(386), w - pad, dpx(418));
+    SetRect(&g_pwhat, w - pad - dpx(130), dpx(168), w - pad, dpx(194));
     SetRect(&g_ppub, w - pad - dpx(150), dpx(PD_H - 64), w - pad, dpx(PD_H - 24));
     SetRect(&g_pclose, g_ppub.left - dpx(8) - dpx(86), g_ppub.top, g_ppub.left - dpx(8), g_ppub.bottom);
 }
@@ -5898,7 +6392,8 @@ static void pd_paint(HWND h) {
     rd_rrect(dc, &g_pchoose, dpx(14), g_phov == PH_CHOOSE ? C_HOVER : C_BG, C_BORDER);
     rd_text(dc, g_pchoose.left, g_pchoose.top, g_pchoose.right, g_pchoose.bottom, L"Choose exe...", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     rd_text(dc, pad, dpx(170), w - pad, dpx(194), L"What's new", F_BOLD, C_TEXT, DT_LEFT | DT_SINGLELINE);
-    rd_text(dc, pad, dpx(170), w - pad, dpx(194), L"one change per line \x2014 edit before publishing if you like", F_SMALL, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+    rd_text(dc, pad + dpx(110), dpx(170), g_pwhat.left - dpx(10), dpx(194), L"one change per line", F_SMALL, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+    rd_text(dc, g_pwhat.left, g_pwhat.top, g_pwhat.right, g_pwhat.bottom, L"What changed?", F_BOLD, g_phov == PH_WHAT ? C_ACCHI : C_ACCLT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     rd_rrect(dc, &g_pnotesbox, dpx(12), C_CARD, GetFocus() == g_pnotes ? C_ACCENT : C_BORDER);
     rd_text(dc, pad, dpx(326), w - pad, dpx(348), L"Who gets it", F_BOLD, C_TEXT, DT_LEFT | DT_SINGLELINE);
     {
@@ -5917,6 +6412,10 @@ static void pd_paint(HWND h) {
                 g_pchan_sel ? L"A GitHub pre-release only your testers' apps install. Not posted to Discord."
                             : L"Players' apps update to it, and it's posted to Discord.",
                 F_SMALL, C_MUTED, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+        if (g_pchan_sel) { /* test builds: what should testers try? */
+            rd_text(dc, pad, g_ptestnbox.top, g_ptestnbox.left - dpx(8), g_ptestnbox.bottom, L"Please test", F_BOLD, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            rd_rrect(dc, &g_ptestnbox, dpx(10), C_CARD, GetFocus() == g_ptestn ? C_ACCENT : C_BORDER);
+        } else {
         /* ping switch (Everyone only) */
         int on = g_pping && !g_pchan_sel && RELEASE_PING_ROLE_ID[0], dis = g_pchan_sel || !RELEASE_PING_ROLE_ID[0];
         RECT sw = {pad, dpx(394), pad + dpx(38), dpx(414)};
@@ -5925,9 +6424,10 @@ static void pd_paint(HWND h) {
         rd_rrect(dc, &knob, dpx(16), dis ? C_MUTED : C_WHITE, dis ? C_MUTED : C_WHITE);
         rd_text(dc, sw.right + dpx(10), dpx(392), w - pad, dpx(416),
                 !RELEASE_PING_ROLE_ID[0] ? L"Ping: no release role set (RELEASE_PING_ROLE_ID in webhook.h)"
-                : g_pchan_sel ? L"Ping the release role  14 not for test builds (no Discord post)"
-                : g_pping ? L"Ping the release role in Discord" : L"Don't ping  14 post quietly",
+                : g_pchan_sel ? L"Ping the release role (not for test builds)"
+                : g_pping ? L"Ping the release role in Discord" : L"Don't ping (post quietly)",
                 F_SMALL, dis ? C_DIM : C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     int hook_saved = secret_load(SECRET_HOOK, sec, sizeof(sec));
     SecureZeroMemory(sec, sizeof(sec));
@@ -5952,7 +6452,14 @@ static void pd_paint(HWND h) {
     rd_rrect(dc, &g_pnews, dpx(16), g_phov == PH_NEWS ? C_HOVER : C_CARD, C_BORDER);
     rd_text(dc, g_pnews.left, g_pnews.top, g_pnews.right, g_pnews.bottom, L"Announcement", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     rd_rrect(dc, &g_phealth, dpx(16), g_phov == PH_HEALTH ? C_HOVER : C_CARD, C_BORDER);
-    rd_text(dc, g_phealth.left, g_phealth.top, g_phealth.right, g_phealth.bottom, L"Health", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    rd_text(dc, g_phealth.left + dpx(10), g_phealth.top, g_phealth.right, g_phealth.bottom, L"Health", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    { /* the bot's status: green = online */
+        COLORREF bc;
+        gw_label(&bc);
+        int cy = (g_phealth.top + g_phealth.bottom) / 2;
+        RECT d = {g_phealth.left + dpx(18), cy - dpx(4), g_phealth.left + dpx(26), cy + dpx(4)};
+        rd_rrect(dc, &d, dpx(8), bc, bc);
+    }
     rd_rrect(dc, &g_phist, dpx(16), g_phov == PH_HISTORY ? C_HOVER : C_CARD, C_BORDER);
     rd_text(dc, g_phist.left, g_phist.top, g_phist.right, g_phist.bottom, L"History", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     rd_rrect(dc, &g_pclose, dpx(16), g_phov == PH_CLOSE ? C_HOVER : C_CARD, C_BORDER);
@@ -5979,7 +6486,8 @@ static int pd_hit(int x, int y) {
     if (PtInRect(&g_phealth, p)) return PH_HEALTH;
     if (PtInRect(&g_pchan[0], p)) return PH_CHAN0;
     if (PtInRect(&g_pchan[1], p)) return PH_CHAN1;
-    if (PtInRect(&g_ppingr, p)) return PH_PING;
+    if (!g_pchan_sel && PtInRect(&g_ppingr, p)) return PH_PING;
+    if (PtInRect(&g_pwhat, p)) return PH_WHAT;
     return PH_NONE;
 }
 static void pd_status(const wchar_t *s, int warn) { wcsncpy(g_pstatus, s, 399); g_pstatus[399] = 0; g_pwarn = warn; g_pdone = 0; InvalidateRect(g_pdlg, NULL, FALSE); }
@@ -6075,13 +6583,26 @@ static void pd_publish(void) {
     j->notify = g_pdlg;
     j->chan = g_pchan_sel;
     j->ping = g_pping;
+    if (g_pchan_sel && g_ptestn) {
+        wchar_t tn[400];
+        GetWindowTextW(g_ptestn, tn, 400);
+        for (wchar_t *c = tn; *c; c++) if (*c == L'\r' || *c == L'\n') *c = L' ';
+        WideCharToMultiByte(CP_UTF8, 0, tn, -1, j->testnote, sizeof(j->testnote), NULL, NULL);
+        wchar_t ip[MAX_PATH];
+        pub_path(L"publisher.ini", ip);
+        if (ip[0]) WritePrivateProfileStringW(L"publisher", L"test_note", tn, ip);
+    }
     InterlockedExchange(&g_pub_busy, 1);
     HANDLE th = CreateThread(NULL, 0, publish_thread, j, 0, NULL);
     if (!th) { InterlockedExchange(&g_pub_busy, 0); free(j); pd_status(L"Couldn't start publishing.", 1); return; }
     CloseHandle(th);
     pd_status(L"Publishing...", 0);
 }
+static void autopause_kick(void);
+#define AP_TIMER 77
+static wchar_t g_ap_msg[500];
 static void pd_close(void) { if (g_pdlg && !g_pub_busy) DestroyWindow(g_pdlg); }
+static void what_changed(void);
 static LRESULT CALLBACK pd_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
     (void)id; (void)ref;
     if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { pd_close(); return 0; }
@@ -6098,6 +6619,16 @@ static LRESULT CALLBACK pd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor((HDC)wp, msg == WM_CTLCOLORSTATIC ? C_MUTED : C_TEXT);
         SetBkColor((HDC)wp, C_CARD);
         return (LRESULT)g_pcardbr;
+    case WM_TIMER:
+        if (wp == AP_TIMER) { SetTimer(h, AP_TIMER, 5 * 60 * 1000, NULL); autopause_kick(); }
+        return 0;
+    case WM_AUTOPAUSE:
+        if (wp == 1) {
+            pd_status(g_ap_msg, 1);
+            FlashWindow(h, TRUE);
+            MessageBoxW(h, g_ap_msg, L"A release was paused", MB_OK | MB_ICONWARNING);
+        }
+        return 0;
     case WM_PUBLISH_STEP:
         wcscpy(g_pstatus, g_pub_msg);
         g_pwarn = 0;
@@ -6143,7 +6674,12 @@ static LRESULT CALLBACK pd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (ip[0]) WritePrivateProfileStringW(L"publisher", L"ping", g_pping ? L"1" : L"0", ip);
             InvalidateRect(h, NULL, FALSE);
         }
-        else if ((k == PH_CHAN0 || k == PH_CHAN1) && !g_pub_busy) { g_pchan_sel = k - PH_CHAN0; InvalidateRect(h, NULL, FALSE); }
+        else if ((k == PH_CHAN0 || k == PH_CHAN1) && !g_pub_busy) {
+            g_pchan_sel = k - PH_CHAN0;
+            ShowWindow(g_ptestn, g_pchan_sel ? SW_SHOW : SW_HIDE);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        else if (k == PH_WHAT && !g_pub_busy) what_changed();
         return 0;
     }
     case WM_KEYDOWN: if (wp == VK_ESCAPE) pd_close(); return 0;
@@ -6151,7 +6687,7 @@ static LRESULT CALLBACK pd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (g_powner && IsWindow(g_powner)) { EnableWindow(g_powner, TRUE); SetForegroundWindow(g_powner); }
         if (g_powner == g_keydlg) g_capture = g_powner_cap;
-        g_pdlg = g_pnotes = g_phook = g_ptok = g_powner = NULL;
+        g_pdlg = g_pnotes = g_phook = g_ptok = g_powner = g_ptestn = NULL;
         if (g_pcardbr) { DeleteObject(g_pcardbr); g_pcardbr = NULL; }
         PostQuitMessage(0); /* the publisher app is just this window */
         return 0;
@@ -6201,6 +6737,11 @@ static void publish_dialog(void) {
     SendMessageW(g_phook, EM_SETCUEBANNER, TRUE, (LPARAM)L"Paste the release webhook URL to set or change it");
     g_ptok = pd_edit(&g_ptokbox, ES_AUTOHSCROLL | ES_PASSWORD);
     SendMessageW(g_ptok, EM_SETCUEBANNER, TRUE, (LPARAM)L"Paste a GitHub token (github_pat_...) to set or change it");
+    g_ptestn = pd_edit(&g_ptestnbox, ES_AUTOHSCROLL);
+    SendMessageW(g_ptestn, EM_SETLIMITTEXT, 300, 0);
+    SendMessageW(g_ptestn, EM_SETCUEBANNER, TRUE, (LPARAM)L"Optional: what testers should try, e.g. \"the new colorblind mode\"");
+    { wchar_t ip[MAX_PATH], tn[400] = L""; pub_path(L"publisher.ini", ip); if (ip[0]) GetPrivateProfileStringW(L"publisher", L"test_note", L"", tn, 400, ip); SetWindowTextW(g_ptestn, tn); }
+    ShowWindow(g_ptestn, g_pchan_sel ? SW_SHOW : SW_HIDE);
     if (!updates_set()) EnableWindow(g_ptok, FALSE);
     { /* newest Crosshair Overlay exe next to the publisher (by the version inside it, whatever it's called) */
         wchar_t dir[MAX_PATH], pat[MAX_PATH], best[MAX_PATH] = L"";
@@ -6229,20 +6770,25 @@ static void publish_dialog(void) {
     if (g_cursor_hidden) restore_cursor();
     ShowWindow(g_pdlg, SW_SHOWNORMAL);
     SetForegroundWindow(g_pdlg);
+    SetTimer(g_pdlg, AP_TIMER, 20000, NULL); /* auto-pause: first look soon, then every 5 minutes */
 }
 
 /* ================= Q/A testers list (publisher) ================= */
+static int repo_get(const wchar_t *name, char **txt, char sha[80]);
+static int repo_put(const wchar_t *name, const char *txt, const char *sha, const char *msg);
 /* testers.txt in the GitHub repo: one tester ID per line (+ optional name). Players' apps read it
    to decide whether they get test builds. Only the publisher (with your token) can change it. */
 #define TD_W 560
 #define TD_H 560
-enum { TH_NONE = -1, TH_SAVE = 1, TH_CLOSE };
+enum { TH_NONE = -1, TH_SAVE = 1, TH_CLOSE, TH_INVITE };
 static HWND g_tedit;
 static char g_tsha[80];
 static wchar_t g_tstatus[300];
 static const wchar_t *TFILE[] = {L"testers.txt", L"news.txt"};
 static int g_twarn, g_thov, g_tloaded;
-static RECT g_tsave, g_tclose, g_teditbox;
+static RECT g_tsave, g_tclose, g_teditbox, g_tinvite;
+static const char *discord_api(void);
+static void grab_after(const char *src, const char *key, const char *stops, char *out, int cap);
 
 static int gh_auth_header(wchar_t *hdr, int cap, const wchar_t *ctype) {
     char tok[300];
@@ -6254,6 +6800,219 @@ static int gh_auth_header(wchar_t *hdr, int cap, const wchar_t *ctype) {
                ctype ? ctype : L"");
     hdr[cap - 1] = 0;
     SecureZeroMemory(wtok, sizeof(wtok));
+    return 1;
+}
+/* A text file in the repo through the API (your token). Returns the HTTP status (404 = doesn't exist yet: *txt = ""),
+   -1 = no token. sha is what repo_put needs to update it. */
+static int repo_get(const wchar_t *name, char **txt, char sha[80]) {
+    wchar_t url[400], hdr[800];
+    char *js = NULL;
+    *txt = NULL;
+    sha[0] = 0;
+    if (!gh_auth_header(hdr, 800, NULL)) return -1;
+    wsprintfW(url, L"%s/repos/%s/contents/%s", gh_api(), UPDATE_REPO, name);
+    int st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 1024 * 1024);
+    SecureZeroMemory(hdr, sizeof(hdr));
+    if (st == 404) { free(js); *txt = _strdup(""); return 404; }
+    if (st != 200 || !js) { free(js); return st ? st : 0; }
+    char *b64 = (char *)malloc(strlen(js) + 1);
+    if (b64 && jstr(jkey(js, NULL, "content"), b64, (int)strlen(js) + 1)) {
+        DWORD n = 0;
+        CryptStringToBinaryA(b64, 0, CRYPT_STRING_BASE64, NULL, &n, NULL, NULL);
+        char *raw = (char *)malloc(n + 1);
+        if (raw && CryptStringToBinaryA(b64, 0, CRYPT_STRING_BASE64, (BYTE *)raw, &n, NULL, NULL)) { raw[n] = 0; *txt = raw; }
+        else free(raw);
+        jstr(jkey(js, NULL, "sha"), sha, 80);
+    }
+    free(b64);
+    free(js);
+    return *txt ? 200 : 0;
+}
+static int repo_put(const wchar_t *name, const char *txt, const char *sha, const char *msg) {
+    wchar_t url[400], hdr[900];
+    DWORD bl = 0, len = (DWORD)strlen(txt);
+    CryptBinaryToStringA((const BYTE *)txt, len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &bl);
+    char *b64 = (char *)malloc(bl + 1), *body = (char *)malloc(bl + 400), *js = NULL;
+    int st = 0;
+    if (b64 && body && (len ? CryptBinaryToStringA((const BYTE *)txt, len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, b64, &bl) : (bl = 0, 1)) &&
+        gh_auth_header(hdr, 900, L"Content-Type: application/json\r\n")) {
+        b64[bl] = 0;
+        snprintf(body, bl + 400, "{\"message\":\"%s\",\"content\":\"%s\"%s%s%s}", msg, b64, sha && sha[0] ? ",\"sha\":\"" : "", sha ? sha : "", sha && sha[0] ? "\"" : "");
+        wsprintfW(url, L"%s/repos/%s/contents/%s", gh_api(), UPDATE_REPO, name);
+        st = https_req(L"PUT", url, hdr, body, (DWORD)strlen(body), &js, NULL, 1024 * 1024);
+        SecureZeroMemory(hdr, sizeof(hdr));
+    }
+    free(b64); free(body); free(js);
+    return st;
+}
+
+/* ---- "What changed?": this version's source (built into the publisher) against what's on GitHub (the last
+   version you published), function by function, said in plain words ---- */
+typedef struct { char name[64]; DWORD h; } CFunc;
+/* the top-level functions of a C file: name -> fingerprint of its body (spaces ignored) */
+static int c_funcs(const char *src, CFunc *out, int max) {
+    int n = 0;
+    const char *l = src;
+    while (*l && n < max) {
+        const char *e = strchr(l, '\n');
+        size_t L = e ? (size_t)(e - l) : strlen(l);
+        /* a definition starts at column 0 and ends with "{" ... ")" before it, not a prototype */
+        if (L > 3 && l[0] != ' ' && l[0] != '\t' && l[0] != '#' && l[0] != '/' && l[0] != '}' && l[L - 1] == '{' && memchr(l, '(', L) &&
+            strncmp(l, "typedef", 7) && strncmp(l, "struct", 6) && strncmp(l, "enum", 4) && !memchr(l, '=', L)) {
+            const char *par = (const char *)memchr(l, '(', L), *ne = par;
+            while (ne > l && (ne[-1] == ' ')) ne--;
+            const char *nb = ne;
+            while (nb > l && (isalnum((unsigned char)nb[-1]) || nb[-1] == '_')) nb--;
+            if (ne > nb && ne - nb < 63) {
+                CFunc *f = &out[n];
+                memcpy(f->name, nb, ne - nb);
+                f->name[ne - nb] = 0;
+                DWORD h = 2166136261u;
+                const char *c = l;
+                for (;;) { /* until a "}" alone at the start of a line */
+                    const char *ee = strchr(c, '\n');
+                    size_t LL = ee ? (size_t)(ee - c) : strlen(c);
+                    for (size_t i = 0; i < LL; i++) if (c[i] != ' ' && c[i] != '\t' && c[i] != '\r') { h ^= (unsigned char)c[i]; h *= 16777619u; }
+                    if (c != l && LL >= 1 && c[0] == '}') { e = ee; break; }
+                    if (!ee) { e = NULL; break; }
+                    c = ee + 1;
+                }
+                f->h = h;
+                n++;
+            }
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    return n;
+}
+/* which part of the app (for people, not code) */
+static const wchar_t *wc_area(const char *f) {
+    static const struct { const char *pre; const wchar_t *area; } A[] = {
+        {"tab_color", L"Color tab"}, {"cb_", L"Color tab"}, {"tab_crosshair", L"Crosshair tab"}, {"tab_look", L"Look tab"}, {"tab_fx", L"Effects tab"},
+        {"tab_themes", L"Themes tab"}, {"tab_profiles", L"Profiles tab"}, {"tab_keys", L"Keybinds tab"}, {"tab_fps", L"FPS Boost tab"}, {"tab_general", L"General tab"},
+        {"tab_updates", L"Updates tab"}, {"invite", L"tester invites"}, {"iv_", L"tester invites"}, {"tester", L"testers"}, {"td_", L"publisher: testers / announcement"},
+        {"health", L"publisher: Health"}, {"hl_", L"publisher: Health"}, {"hv_", L"publisher: Health"}, {"cg_", L"publisher: crash threads"}, {"ht_", L"publisher: Health"},
+        {"gw_", L"publisher: bot"}, {"pd_", L"publisher"}, {"publish", L"publisher"}, {"history", L"publisher: History"}, {"hd_", L"publisher: History"},
+        {"autopause", L"publisher: auto-pause"}, {"what_changed", L"publisher"}, {"wc_", L"publisher"}, {"c_funcs", L"publisher"}, {"repo_", L"publisher"},
+        {"update", L"updates"}, {"upd_", L"updates"}, {"probation", L"updates"}, {"pulled", L"updates"}, {"report", L"crash / bug reports"}, {"crash", L"crash / bug reports"},
+        {"sym_", L"crash / bug reports"}, {"line_", L"crash / bug reports"}, {"frame_", L"crash / bug reports"}, {"rd_", L"report window"}, {"news", L"announcements"},
+        {"stats", L"usage stats"}, {"scene", L"auto-contrast / hide in menus"}, {"mover", L"crosshair position"}, {"target_point", L"crosshair position"},
+        {"render", L"crosshair drawing"}, {"build_shape", L"crosshair drawing"}, {"p_crosshair", L"crosshair drawing"}, {"layer", L"crosshair layers"},
+        {"rbx", L"FPS Boost"}, {"fps", L"FPS Boost"}, {"boost", L"FPS Boost"}, {"splash", L"loading screen"}, {"music", L"loading screen"}, {"tour", L"first-run tour"},
+        {"search", L"settings search"}, {"tip", L"hover tips"}, {"settings_", L"settings export / import"}, {"load_", L"saving settings"}, {"save_", L"saving settings"},
+        {"safe", L"safe mode"}, {"restart_self", L"safe mode"}, {"tray", L"tray menu"}, {"ui_", L"settings window"}, {"draw_", L"settings window"}, {"q_text", L"settings window"},
+        {"p_", L"settings window"}, {"setting_row", L"settings window"}, {"theme", L"themes"}, {"art_", L"themes"}, {"WinMain", L"app startup"}, {"startup", L"app startup"},
+        {"iso_secs", L"publisher: auto-pause"}, {"now_secs", L"publisher: auto-pause"}, {"bot_header", L"publisher: bot"}, {"is_pulled", L"updates"},
+    };
+    for (size_t i = 0; i < sizeof(A) / sizeof(A[0]); i++) if (!strncmp(f, A[i].pre, strlen(A[i].pre))) return A[i].area;
+    return L"other";
+}
+static void what_changed(void) {
+    /* new: crosshair.c from this publisher's source bundle */
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(14), (LPCWSTR)RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
+    DWORD sz = r ? SizeofResource(NULL, r) : 0;
+    const BYTE *b = g ? (const BYTE *)LockResource(g) : NULL;
+    char *nsrc = NULL, *osrc = NULL, sha[80];
+    for (DWORD i = 0; b && i + 8 <= sz;) {
+        DWORD nl, dl;
+        memcpy(&nl, b + i, 4);
+        if (i + 4 + nl + 4 > sz) break;
+        memcpy(&dl, b + i + 4 + nl, 4);
+        if (nl == 11 && !memcmp(b + i + 4, "crosshair.c", 11) && i + 8 + nl + dl <= sz) {
+            nsrc = (char *)malloc(dl + 1);
+            if (nsrc) { memcpy(nsrc, b + i + 8 + nl, dl); nsrc[dl] = 0; }
+            break;
+        }
+        i += 8 + nl + dl;
+    }
+    if (!nsrc) { pd_status(L"This publisher has no source built in, so it can't compare.", 1); return; }
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+    pd_status(L"Comparing with the last version on GitHub...", 0);
+    UpdateWindow(g_pdlg);
+    int st = repo_get(L"crosshair.c", &osrc, sha);
+    if (st == -1) { free(nsrc); pd_status(L"Paste your GitHub token first: it compares with the source on GitHub.", 1); return; }
+    if (st != 200 || !osrc || !osrc[0]) { free(nsrc); free(osrc); pd_status(st == 404 ? L"There's no source on GitHub yet to compare with (it's pushed when you publish)." : L"Couldn't get the last version's source from GitHub.", 1); return; }
+    static CFunc nf[2500], of[2500];
+    int nn = c_funcs(nsrc, nf, 2500), on = c_funcs(osrc, of, 2500);
+    int added = 0, removed = 0, changed = 0;
+    const wchar_t *areas[40];
+    int acount[40], na = 0;
+    wchar_t names[700] = L"";
+    for (int i = 0; i < nn; i++) {
+        int k, kind = 0; /* 1 new, 2 changed */
+        for (k = 0; k < on; k++) if (!strcmp(nf[i].name, of[k].name)) break;
+        if (k == on) { kind = 1; added++; }
+        else if (nf[i].h != of[k].h) { kind = 2; changed++; }
+        if (!kind) continue;
+        const wchar_t *a = wc_area(nf[i].name);
+        int j;
+        for (j = 0; j < na; j++) if (areas[j] == a) break;
+        if (j == na && na < 40) { areas[na] = a; acount[na] = 0; na++; }
+        if (j < 40) acount[j]++;
+        if (lstrlenW(names) < 600) { wchar_t one[80]; wsprintfW(one, L"%s%S%s", names[0] ? L", " : L"", nf[i].name, kind == 1 ? L" (new)" : L""); lstrcatW(names, one); }
+    }
+    for (int k = 0; k < on; k++) {
+        int i;
+        for (i = 0; i < nn; i++) if (!strcmp(nf[i].name, of[k].name)) break;
+        if (i == nn) removed++;
+    }
+    int nl = 0, ol = 0;
+    for (const char *c = nsrc; *c; c++) nl += *c == '\n';
+    for (const char *c = osrc; *c; c++) ol += *c == '\n';
+    free(nsrc);
+    free(osrc);
+    if (!added && !changed && !removed) { pd_status(L"No code changes since the version on GitHub.", 0); return; }
+    /* most-changed areas first */
+    for (int i = 0; i < na; i++)
+        for (int k = i + 1; k < na; k++)
+            if (acount[k] > acount[i]) { int t = acount[i]; acount[i] = acount[k]; acount[k] = t; const wchar_t *x = areas[i]; areas[i] = areas[k]; areas[k] = x; }
+    static wchar_t msg[3000], list[800];
+    list[0] = 0;
+    for (int i = 0; i < na; i++) {
+        wchar_t one[100];
+        wsprintfW(one, L"\x2022 %s (%d)\n", areas[i], acount[i]);
+        if (lstrlenW(list) + lstrlenW(one) < 790) lstrcatW(list, one);
+    }
+    _snwprintf(msg, 3000, L"Since the last version you published:\n\n%s\n%d functions changed, %d new, %d removed. crosshair.c went from %d to %d lines.\n\n"
+                          L"Changed code: %s\n\nCopy this list (to help write What's new)?", list, changed, added, removed, ol, nl, names);
+    msg[2999] = 0;
+    pd_status(L"", 0);
+    g_pstatus[0] = 0;
+    InvalidateRect(g_pdlg, NULL, FALSE);
+#ifdef CH_TEST
+    { wchar_t t[8]; if (GetEnvironmentVariableW(L"CH_WHAT", t, 8)) { log_info(L"test what: %s", msg); return; } }
+#endif
+    if (MessageBoxW(g_pdlg, msg, L"What changed", MB_YESNO | MB_ICONINFORMATION) == IDYES && OpenClipboard(g_pdlg)) {
+        EmptyClipboard();
+        size_t L = wcslen(msg) + 1;
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, L * sizeof(wchar_t));
+        if (hg) {
+            wchar_t *d = (wchar_t *)GlobalLock(hg);
+            wcscpy(d, msg);
+            wchar_t *cut = wcsstr(d, L"\n\nCopy this list");
+            if (cut) *cut = 0;
+            GlobalUnlock(hg);
+            SetClipboardData(CF_UNICODETEXT, hg);
+        }
+        CloseClipboard();
+        pd_status(L"Copied. Paste it somewhere to write the notes from.", 0);
+    }
+}
+/* the Health bot's "Authorization: Bot ..." header and the report channel. 0 = not set up. */
+static int bot_header(wchar_t hdr[400], char chan[40]) {
+    char tok[200];
+    wchar_t ip[MAX_PATH], wchan[40];
+    pub_path(L"publisher.ini", ip);
+    GetPrivateProfileStringW(L"publisher", L"report_channel", L"", wchan, 40, ip);
+    WideCharToMultiByte(CP_UTF8, 0, wchan, -1, chan, 40, NULL, NULL);
+    if (!chan[0] || !secret_load(SECRET_BOT, tok, sizeof(tok))) return 0;
+    wchar_t wt[200];
+    MultiByteToWideChar(CP_UTF8, 0, tok, -1, wt, 200);
+    wsprintfW(hdr, L"Authorization: Bot %s\r\n", wt);
+    SecureZeroMemory(wt, sizeof(wt));
+    SecureZeroMemory(tok, sizeof(tok));
     return 1;
 }
 /* Load testers.txt. 1 = loaded (or doesn't exist yet), 0 = failed. */
@@ -6383,6 +7142,158 @@ out:
     free(u); free(b64); free(body); free(js);
     InvalidateRect(g_tdlg, NULL, FALSE);
 }
+
+/* ---- Tester invite codes ---- */
+/* the editor's text as UTF-8 with \n line ends (free it) */
+static char *tedit_utf8(void) {
+    int n = GetWindowTextLengthW(g_tedit);
+    wchar_t *w = (wchar_t *)malloc((n + 2) * sizeof(wchar_t));
+    if (!w) return NULL;
+    GetWindowTextW(g_tedit, w, n + 1);
+    int k = 0;
+    for (int i = 0; w[i]; i++) if (w[i] != L'\r') w[k++] = w[i];
+    w[k] = 0;
+    int ul = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *u = (char *)malloc(ul + 2);
+    if (u) WideCharToMultiByte(CP_UTF8, 0, w, -1, u, ul, NULL, NULL);
+    free(w);
+    return u;
+}
+static void tedit_set_utf8(const char *u) {
+    int wl = MultiByteToWideChar(CP_UTF8, 0, u, -1, NULL, 0);
+    wchar_t *t = (wchar_t *)malloc(wl * sizeof(wchar_t)), *ww = (wchar_t *)malloc((wl * 2 + 2) * sizeof(wchar_t));
+    if (t && ww) {
+        MultiByteToWideChar(CP_UTF8, 0, u, -1, t, wl);
+        int q = 0;
+        for (int i = 0; t[i]; i++) { if (t[i] == L'\n') ww[q++] = L'\r'; ww[q++] = t[i]; }
+        ww[q] = 0;
+        SetWindowTextW(g_tedit, ww);
+    }
+    free(t); free(ww);
+}
+/* "Make invite code": a random one-time code, good for 7 days. Its hash goes in the list (saved right away),
+   the code itself is copied for you to send. */
+static void invite_make(void) {
+    if (!g_tloaded || g_tkind) return;
+    BYTE r[24];
+    char code[16], shown[20], h[40], until[11], today[11], line[160];
+    int n = 0;
+    while (n < 12) {
+        if (BCryptGenRandom(NULL, r, sizeof(r), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return;
+        for (int i = 0; i < 24 && n < 12; i++) if (r[i] < 240) code[n++] = INVITE_ABC[r[i] % 30]; /* 240 = 8 x 30: no bias */
+    }
+    code[12] = 0;
+    snprintf(shown, sizeof(shown), "%.4s-%.4s-%.4s", code, code + 4, code + 8);
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+    if (!invite_hash(code, h)) return;
+    {   /* expires in 7 days */
+        FILETIME ft;
+        SYSTEMTIME st;
+        GetSystemTimeAsFileTime(&ft);
+        ULONGLONG t = (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + 7ull * 864000000000ull;
+        ft.dwLowDateTime = (DWORD)t;
+        ft.dwHighDateTime = (DWORD)(t >> 32);
+        FileTimeToSystemTime(&ft, &st);
+        snprintf(until, sizeof(until), "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    }
+    today_ymd(today);
+    snprintf(line, sizeof(line), "%s %s  # invite code made %s (works once)", h, until, today);
+    char *u = tedit_utf8();
+    if (!u) return;
+    size_t L = strlen(u);
+    char *nu = (char *)malloc(L + strlen(line) + 4);
+    if (!nu) { free(u); return; }
+    strcpy(nu, u);
+    if (L && nu[L - 1] != '\n') strcat(nu, "\n");
+    strcat(nu, line);
+    strcat(nu, "\n");
+    tedit_set_utf8(nu);
+    free(u); free(nu);
+    testers_save();
+    if (!g_twarn) {
+        wchar_t wc[20];
+        MultiByteToWideChar(CP_UTF8, 0, shown, -1, wc, 20);
+        if (OpenClipboard(g_tdlg)) {
+            EmptyClipboard();
+            HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 40 * sizeof(wchar_t));
+            if (g) { wcscpy((wchar_t *)GlobalLock(g), wc); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
+            CloseClipboard();
+        }
+        wchar_t wu[11];
+        MultiByteToWideChar(CP_UTF8, 0, until, -1, wu, 11);
+        wsprintfW(g_tstatus, L"Invite code %s copied. Send it to the tester: they enter it in Updates \x2192 Tester invite. Works once, until %s.", wc, wu);
+        log_info(L"publisher: made a tester invite code");
+    }
+    SecureZeroMemory(code, sizeof(code));
+    InvalidateRect(g_tdlg, NULL, FALSE);
+}
+/* Invite codes that players used ("Tester invite used" in the report channel): swap each code for that
+   player's ID, which makes the code stop working for anyone else. Needs the Health bot. */
+static void invites_process(void) {
+    wchar_t hdr[400], url[400];
+    char chan[40], *js = NULL;
+    if (g_tkind || !g_tloaded || !bot_header(hdr, chan)) return;
+    wsprintfW(url, L"%S/channels/%S/messages?limit=100", discord_api(), chan);
+    int st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 8 * 1024 * 1024);
+    SecureZeroMemory(hdr, sizeof(hdr));
+    if (st != 200 || !js) { free(js); return; }
+    char codes[20][16], ids[20][12];
+    int n = 0, depth = 0, instr = 0;
+    const char *start = NULL;
+    for (const char *c = js; *c; c++) {
+        if (instr) { if (*c == '\\' && c[1]) c++; else if (*c == '"') instr = 0; continue; }
+        if (*c == '"') { instr = 1; continue; }
+        if (*c == '{') { if (++depth == 1) start = c; }
+        else if (*c == '}' && --depth == 0 && start) {
+            char content[600] = "";
+            jstr(jkey(start, c + 1, "content"), content, sizeof(content));
+            if (strstr(content, "Tester invite used") && n < 20) {
+                grab_after(content, "code `", "`", codes[n], 16);
+                grab_after(content, "id `", "`", ids[n], 12);
+                if (codes[n][0] && is_hex8(ids[n])) n++;
+            }
+            start = NULL;
+        }
+    }
+    free(js);
+    if (!n) return;
+    char *u = tedit_utf8();
+    if (!u) return;
+    int used = 0;
+    for (int i = n - 1; i >= 0; i--) { /* oldest first: whoever used a code first gets it */
+        char *o = (char *)malloc(strlen(u) + 200);
+        if (!o) break;
+        int on = 0, hit = 0;
+        char today[11];
+        today_ymd(today);
+        for (char *l = u; *l;) {
+            char *e = strchr(l, '\n');
+            size_t L = e ? (size_t)(e - l) : strlen(l);
+            char *a = l;
+            while (a < l + L && (*a == ' ' || *a == '\t')) a++;
+            if (!hit && !_strnicmp(a, codes[i], strlen(codes[i]))) { /* the invite line -> the player's ID (hashed on save) */
+                on += sprintf(o + on, "%s  # joined with an invite code on %s", ids[i], today);
+                hit = 1;
+            } else { memcpy(o + on, l, L); on += (int)L; }
+            if (e) o[on++] = '\n';
+            l = e ? e + 1 : l + L;
+        }
+        o[on] = 0;
+        free(u);
+        u = o;
+        used += hit;
+    }
+    if (used) {
+        tedit_set_utf8(u);
+        testers_save();
+        if (!g_twarn) {
+            if (used == 1) wcscpy(g_tstatus, L"An invite code was used: the tester is on the list now, and the code doesn't work anymore.");
+            else wsprintfW(g_tstatus, L"%d invite codes were used: the testers are on the list now, and those codes don't work anymore.", used);
+            log_info(L"publisher: %d tester invite code(s) used, swapped for the testers' IDs", used);
+        }
+    }
+    free(u);
+}
 static void td_paint(HWND h) {
     PAINTSTRUCT ps;
     HDC wdc = BeginPaint(h, &ps);
@@ -6405,13 +7316,17 @@ static void td_paint(HWND h) {
     } else {
     rd_text(dc, pad, dpx(56), w - pad, dpx(96), L"Testers get builds you publish to \"Testers only\" before everyone else. One tester ID per line, a name after it is optional. IDs are scrambled (one-way) when you save, so the public file can't be copied.",
             F_SMALL, C_MUTED, DT_LEFT | DT_WORDBREAK);
-    rd_text(dc, pad, dpx(100), w - pad, dpx(140), L"Testers find their ID by right-clicking the Crosshair Overlay icon near the clock \x2192 \"Copy my tester ID\", then send it to you.",
+    rd_text(dc, pad, dpx(100), w - pad, dpx(140), L"Or click Make invite code and send them the code: they type it in Updates \x2192 Tester invite, and it's swapped for their ID the next time you open this.",
             F_SMALL, C_DIM, DT_LEFT | DT_WORDBREAK);
     }
     rd_rrect(dc, &g_teditbox, dpx(12), C_CARD, GetFocus() == g_tedit ? C_ACCENT : C_BORDER);
     if (g_tstatus[0]) rd_text(dc, pad, g_teditbox.bottom + dpx(10), w - pad, g_teditbox.bottom + dpx(52), g_tstatus, F_SMALL, g_twarn ? C_WARN : C_ACCLT, DT_LEFT | DT_WORDBREAK);
     rd_rrect(dc, &g_tclose, dpx(16), g_thov == TH_CLOSE ? C_HOVER : C_CARD, C_BORDER);
     rd_text(dc, g_tclose.left, g_tclose.top, g_tclose.right, g_tclose.bottom, L"Close", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!g_tkind) {
+        rd_rrect(dc, &g_tinvite, dpx(16), !g_tloaded ? C_TRACK : g_thov == TH_INVITE ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_tinvite.left, g_tinvite.top, g_tinvite.right, g_tinvite.bottom, L"Make invite code", F_BOLD, g_tloaded ? C_TEXT : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     COLORREF sc = !g_tloaded ? C_TRACK : g_thov == TH_SAVE ? C_ACCHI : C_ACCENT;
     rd_rrect(dc, &g_tsave, dpx(16), sc, sc);
     rd_text(dc, g_tsave.left, g_tsave.top, g_tsave.right, g_tsave.bottom, L"Save", F_BOLD, g_tloaded ? C_ONACC : C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -6426,6 +7341,7 @@ static int td_hit(int x, int y) {
     POINT p = {x, y};
     if (PtInRect(&g_tsave, p)) return TH_SAVE;
     if (PtInRect(&g_tclose, p)) return TH_CLOSE;
+    if (!g_tkind && PtInRect(&g_tinvite, p)) return TH_INVITE;
     return TH_NONE;
 }
 static LRESULT CALLBACK td_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -6453,6 +7369,7 @@ static LRESULT CALLBACK td_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         int k = td_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (k == TH_SAVE) testers_save();
+        else if (k == TH_INVITE) invite_make();
         else if (k == TH_CLOSE) DestroyWindow(h);
         return 0;
     }
@@ -6489,6 +7406,7 @@ static void testers_dialog(void) {
     SetRect(&g_teditbox, pad, dpx(150), w - pad, dpx(420));
     SetRect(&g_tsave, w - pad - dpx(150), hh - dpx(64), w - pad, hh - dpx(24));
     SetRect(&g_tclose, g_tsave.left - dpx(12) - dpx(110), g_tsave.top, g_tsave.left - dpx(12), g_tsave.bottom);
+    SetRect(&g_tinvite, pad, g_tsave.top, pad + dpx(170), g_tsave.bottom);
     RECT wa;
     GetWindowRect(g_pdlg, &wa);
     g_tdlg = CreateWindowExW(0, L"CrosshairTesters", g_tkind ? L"Announcement" : L"Q/A testers", WS_POPUP | WS_SYSMENU,
@@ -6507,6 +7425,7 @@ static void testers_dialog(void) {
     UpdateWindow(g_tdlg);
     SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
     g_tloaded = testers_load();
+    if (g_tloaded) invites_process(); /* used invite codes -> those players' IDs */
     InvalidateRect(g_tdlg, NULL, FALSE);
     SetFocus(g_tedit);
 }
@@ -6768,7 +7687,7 @@ typedef struct {
     int n[7];             /* 0 crash, 1 error, 2 undone, 3 report, 4 roblox crash, 5 tester ok, 6 usage */
     char pcs[7][NHID][9]; /* distinct install / user ids per kind */
     int npc[7];
-    wchar_t reason[3][120]; int rcount[3];
+    wchar_t reason[3][120]; int rcount[3]; char rkey[3][9]; /* top crash / error reasons and their crash keys */
     char first[11];       /* newest message date for this version */
     int st_sum, st_n, st_max; /* startup time (ms) from usage stats */
 } HealthVer;
@@ -6776,8 +7695,358 @@ static HealthVer g_hver[NHV];
 static int g_nhv, g_hlth_msgs, g_hlhov = -1, g_hlsetup;
 static wchar_t g_hlstatus[300];
 static HWND g_hldlg, g_hltok, g_hlchan;
-static RECT g_hlsave, g_hlrefresh, g_hlchange, g_hlclose, g_hltokbox, g_hlchanbox;
-enum { HL_SAVE = 1, HL_REFRESH, HL_CHANGE, HL_CLOSE };
+static RECT g_hlsave, g_hlrefresh, g_hlchange, g_hlclose, g_hltokbox, g_hlchanbox, g_hltest, g_hltest2;
+enum { HL_SAVE = 1, HL_REFRESH, HL_CHANGE, HL_CLOSE, HL_TEST, HL_AP, HL_ROW = 100 };
+static RECT g_hlap;
+static int autopause_on(void);
+static void autopause_set(int on);
+/* Crash groups: every crash / error with the same reason (same crash key), across versions and PCs.
+   Each gets a Discord thread that new reports of it go into, and can be marked fixed. */
+#define NCG 48
+typedef struct {
+    char key[9], maxver[16], msgid[24], tid[24];
+    wchar_t reason[120];
+    int n, npc;
+    char pcs[NHID][9];
+} CrashGrp;
+static CrashGrp g_cg[NCG];
+static int g_ncg;
+static char g_guild[24];
+static wchar_t g_hlnote[220];
+static RECT g_hlrow[NHV];
+static char g_hlrowkey[NHV][9];
+/* "Test bot" results: one line per check, 1 = passed, 0 = failed, 2 = warning / couldn't tell */
+#define NHT 6
+static wchar_t g_ht[NHT][200];
+static int g_htok[NHT], g_htn, g_htview;
+
+/* ---- Bot presence: while the publisher is open, the Health bot stays connected to Discord's gateway
+   (a live connection, like a normal bot), so it shows as Online. Closing the publisher takes it offline.
+   It only says hello and keeps the line alive: no intents, it doesn't read or post anything this way. ---- */
+static volatile LONG g_gw_run, g_gw_state; /* state: 0 off, 1 connecting, 2 online, 3 stopped (see g_gw_why) */
+static wchar_t g_gw_why[160];
+static HINTERNET g_gw_ws;
+static CRITICAL_SECTION g_gw_cs;
+static volatile LONG g_gw_seq = -1, g_gw_hbms, g_gw_acked;
+static HANDLE g_gw_thread, g_gw_wake;
+static void gw_redraw(void) { if (g_hldlg) InvalidateRect(g_hldlg, NULL, FALSE); if (g_pdlg) InvalidateRect(g_pdlg, NULL, FALSE); }
+static const wchar_t *gw_url(void) {
+#ifdef CH_TEST
+    static wchar_t t[200];
+    if (GetEnvironmentVariableW(L"CH_DISCORD_GW", t, 200)) return t;
+#endif
+    return L"https://gateway.discord.gg/?v=10&encoding=json";
+}
+static int gw_send(const char *txt) {
+    int ok = 0;
+    EnterCriticalSection(&g_gw_cs);
+    if (g_gw_ws) ok = WinHttpWebSocketSend(g_gw_ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)txt, (DWORD)strlen(txt)) == NO_ERROR;
+    LeaveCriticalSection(&g_gw_cs);
+    return ok;
+}
+static void gw_heartbeat(void) {
+    char hb[48];
+    LONG q = g_gw_seq;
+    if (q < 0) strcpy(hb, "{\"op\":1,\"d\":null}");
+    else sprintf(hb, "{\"op\":1,\"d\":%ld}", (long)q);
+    InterlockedExchange(&g_gw_acked, 0);
+    gw_send(hb);
+}
+static DWORD WINAPI gw_beat_thread(LPVOID p) { /* sends a heartbeat every interval while this connection lives */
+    HINTERNET mine = (HINTERNET)p;
+    DWORD first = (DWORD)(g_gw_hbms * ((GetTickCount() % 1000) / 1000.0)); /* Discord asks for a random first delay */
+    if (WaitForSingleObject(g_gw_wake, first) == WAIT_OBJECT_0) return 0;
+    while (g_gw_run && g_gw_ws == mine) {
+        if (!g_gw_acked && g_gw_state == 2) { /* no answer to the last one: the line is dead */
+            EnterCriticalSection(&g_gw_cs);
+            if (g_gw_ws == mine) WinHttpWebSocketClose(mine, 4000, NULL, 0);
+            LeaveCriticalSection(&g_gw_cs);
+            return 0;
+        }
+        gw_heartbeat();
+        if (WaitForSingleObject(g_gw_wake, (DWORD)g_gw_hbms) == WAIT_OBJECT_0) return 0;
+    }
+    return 0;
+}
+/* one whole text message from the socket. 1 = got one, 0 = closed/failed */
+static int gw_recv(HINTERNET ws, char *buf, DWORD cap, DWORD *len) {
+    DWORD n = 0;
+    for (;;) {
+        DWORD got = 0;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE t;
+        if (n >= cap - 1) return 0;
+        if (WinHttpWebSocketReceive(ws, buf + n, cap - 1 - n, &got, &t) != NO_ERROR) return 0;
+        if (t == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) return 0;
+        n += got;
+        if (t == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || t == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) break;
+    }
+    buf[n] = 0;
+    *len = n;
+    return 1;
+}
+static int gw_session(const char *tok) { /* returns 1 to reconnect, 0 to stop */
+    URL_COMPONENTS uc;
+    wchar_t host[256], path[512], extra[512], full[1100];
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 512;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 512;
+    if (!WinHttpCrackUrl(gw_url(), 0, 0, &uc)) return 0;
+    wsprintfW(full, L"%s%s", path, extra);
+    int again = 1;
+    HINTERNET s = WinHttpOpen(L"CrosshairPublisher/" VER_WSTR, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) s = WinHttpOpen(L"CrosshairPublisher/" VER_WSTR, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET c = s ? WinHttpConnect(s, host, uc.nPort, 0) : NULL;
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", full, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    HINTERNET ws = NULL;
+    char *buf = (char *)malloc(1 << 20);
+    if (r && buf) {
+#ifdef CH_TEST
+        DWORD sf = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &sf, sizeof(sf));
+#endif
+        WinHttpSetOption(r, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0);
+        if (WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL))
+            ws = WinHttpWebSocketCompleteUpgrade(r, 0);
+    }
+    if (r) { WinHttpCloseHandle(r); r = NULL; }
+    if (!ws) {
+        wcscpy(g_gw_why, L"Couldn't reach Discord. Trying again...");
+        log_warn(L"bot presence: couldn't connect to the gateway (error %lu)", GetLastError());
+        goto out;
+    }
+    EnterCriticalSection(&g_gw_cs);
+    g_gw_ws = ws;
+    LeaveCriticalSection(&g_gw_cs);
+    DWORD len = 0;
+    HANDLE beat = NULL;
+    int identified = 0;
+    while (g_gw_run && gw_recv(ws, buf, 1 << 20, &len)) {
+        const char *e = buf + len;
+        const char *opv = jkey(buf, e, "op");
+        int op = opv ? atoi(opv) : -1;
+        const char *sv = jkey(buf, e, "s");
+        if (sv && *sv >= '0' && *sv <= '9') InterlockedExchange(&g_gw_seq, atol(sv));
+        if (op == 10 && !identified) { /* Hello: start heartbeats, then say who we are */
+            const char *hv = jkey(buf, e, "heartbeat_interval");
+            InterlockedExchange(&g_gw_hbms, hv ? atol(hv) : 41250);
+            if (g_gw_hbms < 1000) InterlockedExchange(&g_gw_hbms, 41250);
+            InterlockedExchange(&g_gw_acked, 1);
+            ResetEvent(g_gw_wake);
+            beat = CreateThread(NULL, 0, gw_beat_thread, ws, 0, NULL);
+            static char id[700];
+            char tj[300] = "";
+            json_cat(tj, sizeof(tj), tok);
+            snprintf(id, sizeof(id),
+                     "{\"op\":2,\"d\":{\"token\":\"%s\",\"intents\":0,\"properties\":{\"os\":\"windows\",\"browser\":\"CrosshairPublisher\",\"device\":\"CrosshairPublisher\"},"
+                     "\"presence\":{\"status\":\"online\",\"since\":null,\"afk\":false,\"activities\":[{\"name\":\"crash reports\",\"type\":3}]}}}", tj);
+            gw_send(id);
+            SecureZeroMemory(id, sizeof(id));
+            SecureZeroMemory(tj, sizeof(tj));
+            identified = 1;
+        } else if (op == 11) InterlockedExchange(&g_gw_acked, 1);
+        else if (op == 1) gw_heartbeat();
+        else if (op == 0) {
+            char t[40] = "";
+            jstr(jkey(buf, e, "t"), t, sizeof(t));
+            if (!strcmp(t, "READY")) {
+                InterlockedExchange(&g_gw_state, 2);
+                g_gw_why[0] = 0;
+                log_info(L"bot presence: online");
+                gw_redraw();
+            }
+        } else if (op == 7 || op == 9) break; /* Discord asks us to reconnect */
+    }
+    {   /* why it ended */
+        USHORT code = 0;
+        BYTE reason[128];
+        DWORD rl = 0;
+        if (WinHttpWebSocketQueryCloseStatus(ws, &code, reason, sizeof(reason), &rl) == NO_ERROR && code) {
+            log_info(L"bot presence: closed (%u)", code);
+            if (code == 4004) { wcscpy(g_gw_why, L"Discord says the bot token is wrong."); again = 0; }
+            else if (code == 4013 || code == 4014) { wcscpy(g_gw_why, L"Discord refused the connection settings."); again = 0; }
+            else wcscpy(g_gw_why, L"Connection dropped. Reconnecting...");
+        } else if (g_gw_run) wcscpy(g_gw_why, L"Connection dropped. Reconnecting...");
+    }
+    EnterCriticalSection(&g_gw_cs);
+    g_gw_ws = NULL;
+    LeaveCriticalSection(&g_gw_cs);
+    SetEvent(g_gw_wake);
+    if (beat) { WaitForSingleObject(beat, 3000); CloseHandle(beat); }
+    WinHttpWebSocketClose(ws, 1000, NULL, 0);
+    WinHttpCloseHandle(ws);
+out:
+    free(buf);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return again;
+}
+static DWORD WINAPI gw_thread(LPVOID p) {
+    (void)p;
+    int wait = 2000;
+    while (g_gw_run) {
+        char tok[200];
+        if (!secret_load(SECRET_BOT, tok, sizeof(tok)) || !tok[0]) { InterlockedExchange(&g_gw_state, 0); break; }
+        InterlockedExchange(&g_gw_state, 1);
+        InterlockedExchange(&g_gw_seq, -1);
+        gw_redraw();
+        DWORD t0 = GetTickCount();
+        int again = gw_session(tok);
+        SecureZeroMemory(tok, sizeof(tok));
+        if (!g_gw_run) break;
+        if (!again) { InterlockedExchange(&g_gw_state, 3); gw_redraw(); break; }
+        InterlockedExchange(&g_gw_state, 1);
+        gw_redraw();
+        if (GetTickCount() - t0 > 60000) wait = 2000; /* it had been up a while: reconnect quickly */
+        Sleep(wait);
+        if (wait < 60000) wait *= 2;
+    }
+    if (g_gw_state != 3) InterlockedExchange(&g_gw_state, 0);
+    gw_redraw();
+    return 0;
+}
+/* start (or restart, after a new token) the bot's live connection */
+static void gw_start(void) {
+    static int init;
+    if (!init) { InitializeCriticalSection(&g_gw_cs); g_gw_wake = CreateEventW(NULL, TRUE, FALSE, NULL); init = 1; }
+    if (g_gw_thread) {
+        InterlockedExchange(&g_gw_run, 0);
+        EnterCriticalSection(&g_gw_cs);
+        if (g_gw_ws) WinHttpWebSocketClose(g_gw_ws, 1000, NULL, 0);
+        LeaveCriticalSection(&g_gw_cs);
+        SetEvent(g_gw_wake);
+        WaitForSingleObject(g_gw_thread, 5000);
+        CloseHandle(g_gw_thread);
+        g_gw_thread = NULL;
+    }
+    g_gw_why[0] = 0;
+    InterlockedExchange(&g_gw_run, 1);
+    g_gw_thread = CreateThread(NULL, 0, gw_thread, NULL, 0, NULL);
+}
+static void gw_stop(void) {
+    if (!g_gw_thread) return;
+    InterlockedExchange(&g_gw_run, 0);
+    EnterCriticalSection(&g_gw_cs);
+    if (g_gw_ws) WinHttpWebSocketClose(g_gw_ws, 1000, NULL, 0); /* says goodbye: Discord shows it offline right away */
+    LeaveCriticalSection(&g_gw_cs);
+    SetEvent(g_gw_wake);
+    WaitForSingleObject(g_gw_thread, 4000);
+}
+static const wchar_t *gw_label(COLORREF *col) {
+    switch (g_gw_state) {
+    case 2: *col = RGB(46, 204, 113); return L"Bot online";
+    case 1: *col = C_WARN; return g_gw_why[0] ? g_gw_why : L"Bot connecting...";
+    case 3: *col = RGB(240, 90, 75); return g_gw_why[0] ? g_gw_why : L"Bot offline";
+    default: *col = C_DIM; return L"Bot offline";
+    }
+}
+static const char *discord_api(void);
+static void ht_add(int ok, const wchar_t *fmt, ...) {
+    if (g_htn >= NHT) return;
+    va_list a;
+    va_start(a, fmt);
+    wvsprintfW(g_ht[g_htn], fmt, a);
+    va_end(a);
+    g_htok[g_htn++] = ok;
+}
+/* Checks the bot step by step: token, the channel, reading history, and the Message Content intent.
+   tok/chan: what's typed in (empty = the saved ones). Nothing is posted anywhere. */
+static void health_test(const char *tok_in, const char *chan_in) {
+    char tok[200], chan[40], *js = NULL, name[100];
+    wchar_t hdr[400], url[400], wn[100];
+    g_htn = 0;
+    g_htview = 1;
+    lstrcpynA(chan, chan_in, sizeof(chan));
+    if (!chan[0]) {
+        wchar_t ip[MAX_PATH], wc[40];
+        pub_path(L"publisher.ini", ip);
+        GetPrivateProfileStringW(L"publisher", L"report_channel", L"", wc, 40, ip);
+        WideCharToMultiByte(CP_UTF8, 0, wc, -1, chan, sizeof(chan), NULL, NULL);
+    }
+    if (tok_in[0]) lstrcpynA(tok, tok_in, sizeof(tok));
+    else if (!secret_load(SECRET_BOT, tok, sizeof(tok))) tok[0] = 0;
+    if (!tok[0]) { ht_add(0, L"No bot token. Paste it in the Bot token box first."); return; }
+    { wchar_t wt[200]; MultiByteToWideChar(CP_UTF8, 0, tok, -1, wt, 200); wsprintfW(hdr, L"Authorization: Bot %s\r\n", wt); SecureZeroMemory(wt, sizeof(wt)); }
+    SecureZeroMemory(tok, sizeof(tok));
+    /* 1. the token */
+    wsprintfW(url, L"%S/users/@me", discord_api());
+    int st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 256 * 1024);
+    if (st == 200 && js) {
+        name[0] = 0;
+        jstr(jkey(js, NULL, "username"), name, sizeof(name));
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 100);
+        ht_add(1, L"Token works: signed in as bot \"%s\".", wn);
+    } else if (st == 401) {
+        ht_add(0, L"Discord says the token is wrong. Bot page \x2192 Reset Token, copy the new one and paste it here.");
+        goto done;
+    } else {
+        ht_add(0, st ? L"Discord answered HTTP %d. Try again in a minute." : L"Couldn't reach Discord (no internet?).", st);
+        goto done;
+    }
+    free(js);
+    js = NULL;
+    /* 2. the channel */
+    if (!chan[0]) { ht_add(0, L"No channel ID. Right-click the bug-report channel \x2192 Copy Channel ID and paste it."); goto done; }
+    for (const char *c = chan; *c; c++)
+        if (*c < '0' || *c > '9') { ht_add(0, L"The channel ID should only be numbers (right-click the channel \x2192 Copy Channel ID)."); goto done; }
+    wsprintfW(url, L"%S/channels/%S", discord_api(), chan);
+    st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 256 * 1024);
+    if (st == 200 && js) {
+        name[0] = 0;
+        jstr(jkey(js, NULL, "name"), name, sizeof(name));
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 100);
+        ht_add(1, L"Can see the channel #%s.", wn);
+    } else if (st == 403) {
+        ht_add(0, L"Can't see that channel. Invite the bot to your server (OAuth2 link) and allow it View Channel there.");
+        goto done;
+    } else if (st == 404) {
+        ht_add(0, L"Discord can't find that channel. Check the ID, and that the bot is in that server.");
+        goto done;
+    } else {
+        ht_add(0, L"Couldn't check the channel (HTTP %d).", st);
+        goto done;
+    }
+    free(js);
+    js = NULL;
+    /* 3. reading old messages, 4. their text (Message Content intent) */
+    wsprintfW(url, L"%S/channels/%S/messages?limit=25", discord_api(), chan);
+    st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 4 * 1024 * 1024);
+    if (st == 403) { ht_add(0, L"Can't read the messages. Give the bot Read Message History in that channel."); goto done; }
+    if (st != 200 || !js) { ht_add(0, L"Couldn't read the messages (HTTP %d).", st); goto done; }
+    int total = 0, others = 0, blank = 0, reports = 0, depth = 0, instr = 0;
+    const char *start = NULL;
+    for (const char *c = js; *c; c++) {
+        if (instr) { if (*c == '\\' && c[1]) c++; else if (*c == '"') instr = 0; continue; }
+        if (*c == '"') { instr = 1; continue; }
+        if (*c == '{') { if (++depth == 1) start = c; }
+        else if (*c == '}' && --depth == 0 && start) {
+            static char content[600];
+            const char *e = c + 1, *em = jkey(start, e, "embeds");
+            content[0] = 0;
+            jstr(jkey(start, e, "content"), content, sizeof(content));
+            total++;
+            if (jkey(start, e, "webhook_id")) { /* the app's reports come from a webhook: needs the intent to be readable */
+                others++;
+                int has_embed = em && em[0] == '[' && em[1] != ']';
+                if (!content[0] && !has_embed) blank++;
+                if (strstr(content, "(automatic)") || strstr(content, "**Usage**") || strstr(content, "Problem report") || strstr(content, "Tester:")) reports++;
+            }
+            start = NULL;
+        }
+    }
+    ht_add(1, L"Can read the channel's messages (%d of the newest loaded).", total);
+    if (g_gw_state == 2) ht_add(1, L"Bot shows as Online in Discord (while the publisher is open).");
+    else if (g_gw_state == 3) ht_add(0, L"Bot can't go online: %s", g_gw_why);
+    else ht_add(2, L"Bot is still connecting, so it may show offline for a few more seconds.");
+    if (!others) ht_add(2, L"No reports in the channel yet, so the Message Content check has to wait for the first one.");
+    else if (blank == others) ht_add(0, L"Messages come through empty: turn on \"Message Content Intent\" on the bot's page, then test again.");
+    else if (reports) ht_add(1, L"Message Content works: %d report%s from the app found. Health is ready.", reports, reports == 1 ? L"" : L"s");
+    else ht_add(2, L"Message text comes through, but none of the newest messages are from the app. Is this the bug-report channel?");
+done:
+    free(js);
+    SecureZeroMemory(hdr, sizeof(hdr));
+}
 static const char *discord_api(void) {
 #ifdef CH_TEST
     static char t[200];
@@ -6792,7 +8061,7 @@ static int ver_cmp_s(const char *a, const char *b) {
     for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
 }
-static void hv_add(const char *ver, int kind, const char *pc, const wchar_t *reason, const char *date) {
+static void hv_add(const char *ver, int kind, const char *pc, const wchar_t *reason, const char *date, const char *key) {
     int i;
     for (i = 0; i < g_nhv; i++) if (!strcmp(g_hver[i].ver, ver)) break;
     if (i == g_nhv) {
@@ -6814,10 +8083,10 @@ static void hv_add(const char *ver, int kind, const char *pc, const wchar_t *rea
         for (k = 0; k < h->npc[kind]; k++) if (!strcmp(h->pcs[kind][k], pc)) break;
         if (k == h->npc[kind] && k < NHID) lstrcpynA(h->pcs[kind][h->npc[kind]++], pc, 9);
     }
-    if (reason && reason[0] && kind == 0) { /* most common crash places */
+    if (reason && reason[0] && (kind == 0 || kind == 1)) { /* most common crash / error reasons */
         int k, empty = -1;
         for (k = 0; k < 3; k++) { if (!wcscmp(h->reason[k], reason)) { h->rcount[k]++; return; } if (!h->reason[k][0] && empty < 0) empty = k; }
-        if (empty >= 0) { lstrcpynW(h->reason[empty], reason, 120); h->rcount[empty] = 1; }
+        if (empty >= 0) { lstrcpynW(h->reason[empty], reason, 120); h->rcount[empty] = 1; lstrcpynA(h->rkey[empty], key ? key : "", 9); }
     }
 }
 /* text right after `key` up to one of the stop characters */
@@ -6830,18 +8099,169 @@ static void grab_after(const char *src, const char *key, const char *stops, char
     while (*p && !strchr(stops, *p) && n < cap - 1) out[n++] = *p++;
     out[n] = 0;
 }
+/* "Fixed" marks: publisher.ini [fixed] <crash key> = the newest version that still had it when you marked it. */
+static int fixed_get(const char *key, char ver[16]) {
+    wchar_t ip[MAX_PATH], wk[12], wv[16];
+    ver[0] = 0;
+    pub_path(L"publisher.ini", ip);
+    MultiByteToWideChar(CP_UTF8, 0, key, -1, wk, 12);
+    GetPrivateProfileStringW(L"fixed", wk, L"", wv, 16, ip);
+    WideCharToMultiByte(CP_UTF8, 0, wv, -1, ver, 16, NULL, NULL);
+    return ver[0] != 0;
+}
+static void fixed_set(const char *key, const char *ver) {
+    wchar_t ip[MAX_PATH], wk[12], wv[16];
+    pub_path(L"publisher.ini", ip);
+    MultiByteToWideChar(CP_UTF8, 0, key, -1, wk, 12);
+    if (ver) MultiByteToWideChar(CP_UTF8, 0, ver, -1, wv, 16);
+    WritePrivateProfileStringW(L"fixed", wk, ver ? wv : NULL, ip);
+}
+static CrashGrp *cg_find(const char *key) {
+    for (int i = 0; i < g_ncg; i++) if (!strcmp(g_cg[i].key, key)) return &g_cg[i];
+    return NULL;
+}
+/* fixed, and then seen again in a newer version */
+static int cg_came_back(const CrashGrp *g) {
+    char fv[16];
+    return fixed_get(g->key, fv) && ver_cmp_s(g->maxver, fv) > 0;
+}
+static void cg_add(const char *key, const wchar_t *reason, const char *ver, const char *pc, const char *msgid) {
+    CrashGrp *g = cg_find(key);
+    if (!g) {
+        if (g_ncg >= NCG) return;
+        g = &g_cg[g_ncg++];
+        memset(g, 0, sizeof(*g));
+        lstrcpynA(g->key, key, 9);
+        lstrcpynW(g->reason, reason, 120);
+    }
+    g->n++;
+    if (!g->maxver[0] || ver_cmp_s(ver, g->maxver) > 0) lstrcpynA(g->maxver, ver, 16);
+    if (msgid) lstrcpynA(g->msgid, msgid, 24); /* pages go newest -> oldest: ends on the oldest one in the channel */
+    if (pc && pc[0]) {
+        int k;
+        for (k = 0; k < g->npc; k++) if (!strcmp(g->pcs[k], pc)) break;
+        if (k == g->npc && k < NHID) lstrcpynA(g->pcs[g->npc++], pc, 9);
+    }
+}
+/* The thread's name: how often, how many PCs, fixed / came back, and the reason. UTF-8, under 100 characters. */
+static void cg_name(const CrashGrp *g, char *out, int cap) {
+    char r[300], fv[16], pre[80];
+    WideCharToMultiByte(CP_UTF8, 0, g->reason, -1, r, sizeof(r), NULL, NULL);
+    if (cg_came_back(g)) snprintf(pre, sizeof(pre), "\xF0\x9F\x94\x81 Came back in v%s \xC2\xB7 ", g->maxver);
+    else if (fixed_get(g->key, fv)) snprintf(pre, sizeof(pre), "\xE2\x9C\x85 Fixed after v%s \xC2\xB7 ", fv);
+    else snprintf(pre, sizeof(pre), "\xF0\x9F\x92\xA5 ");
+    snprintf(out, cap, "%s%d\xC3\x97 (%d PC%s) \xC2\xB7 %s", pre, g->n, g->npc, g->npc == 1 ? "" : "s", r);
+    int lim = cap < 96 ? cap - 1 : 95; /* Discord allows 100 */
+    if ((int)strlen(out) > lim) {
+        int k = lim - 3;
+        while (k > 0 && ((unsigned char)out[k] & 0xC0) == 0x80) k--;
+        strcpy(out + k, "...");
+    }
+}
+/* One page of messages (channel or a crash thread) into the counts. Returns how many messages it had. */
+static int hl_parse(const char *js, char *last_id, int in_thread) {
+    int depth = 0, instr = 0, got = 0;
+    const char *start = NULL;
+    for (const char *c = js; *c; c++) {
+        if (instr) { if (*c == '\\' && c[1]) c++; else if (*c == '"') instr = 0; continue; }
+        if (*c == '"') { instr = 1; continue; }
+        if (*c == '{') { if (++depth == 1) start = c; }
+        else if (*c == '}' && --depth == 0 && start) {
+            const char *e = c + 1;
+            static char content[2400], desc[2400], foot[200], date[40], mid[24];
+            content[0] = desc[0] = foot[0] = date[0] = mid[0] = 0;
+            jstr(jkey(start, e, "id"), mid, sizeof(mid));
+            if (last_id) lstrcpynA(last_id, mid, 24); /* the last one is the oldest: the next page starts there */
+            jstr(jkey(start, e, "content"), content, sizeof(content));
+            jstr(jkey(start, e, "timestamp"), date, sizeof(date));
+            date[10] = 0;
+            const char *em = jkey(start, e, "embeds");
+            if (em) { jstr(jkey(em, e, "description"), desc, sizeof(desc)); const char *ft = jkey(em, e, "footer"); if (ft) jstr(jkey(ft, e, "text"), foot, sizeof(foot)); }
+            got++;
+            g_hlth_msgs++;
+            start = NULL;
+            /* what kind */
+            int kind = -1;
+            if (strstr(content, "Crash (automatic)") || strstr(content, "App crash (automatic)")) kind = 0;
+            else if (strstr(content, "Update undone (automatic)")) kind = 2;
+            else if (strstr(content, "Error (automatic)")) kind = 1;
+            else if (strstr(content, "Roblox crash (automatic)")) kind = 4;
+            else if (strstr(content, "**Problem report**")) kind = 3;
+            else if (strstr(content, "Tester: looks good")) kind = 5;
+            else if (strstr(content, "**Usage**")) kind = 6;
+            if (kind < 0) continue;
+            /* which version: the first " v1.2.3" */
+            char ver[16] = "";
+            for (const char *q = content; (q = strstr(q, " v")); q++)
+                if (q[2] >= '0' && q[2] <= '9') { int k = 0; q += 2; while ((isdigit((unsigned char)*q) || *q == '.') && k < 15) ver[k++] = *q++; ver[k] = 0; break; }
+            if (!ver[0]) continue;
+            /* which PC */
+            char pc[24] = "";
+            grab_after(foot, "install id ", " ", pc, sizeof(pc));
+            if (!pc[0]) grab_after(content, "id `", "`", pc, sizeof(pc));
+            if (!pc[0]) grab_after(content, "user `", "`", pc, sizeof(pc));
+            /* crash / error: the reason (first line of "What happened") and its crash key */
+            wchar_t rw[120] = L"";
+            char key[12] = "";
+            if (kind == 0 || kind == 1) {
+                static char r[1400];
+                static wchar_t full[700];
+                grab_after(desc, "**What happened**\n", "\n", r, sizeof(r));
+                if (!r[0]) grab_after(content, "**What happened:** ", "\n", r, sizeof(r));
+                MultiByteToWideChar(CP_UTF8, 0, r, -1, full, 700);
+                lstrcpynW(rw, full, 120);
+                grab_after(foot, "crash key ", " ", key, sizeof(key));
+                if (!key[0] && full[0]) crash_key(full, key); /* older reports: same key the app would have made */
+                key[8] = 0;
+            }
+            hv_add(ver, kind, pc, rw, date, key);
+            if (key[0] && rw[0]) cg_add(key, rw, ver, pc, in_thread ? NULL : mid);
+            if (kind == 6) { /* usage line: "start 0.4 s" */
+                const char *q = strstr(content, "start ");
+                int a = 0, b = 0;
+                if (q && sscanf(q + 6, "%d.%d s", &a, &b) >= 1 && (a || b))
+                    for (int k = 0; k < g_nhv; k++)
+                        if (!strcmp(g_hver[k].ver, ver)) {
+                            int ms = a * 1000 + b * 100;
+                            g_hver[k].st_sum += ms;
+                            g_hver[k].st_n++;
+                            if (ms > g_hver[k].st_max) g_hver[k].st_max = ms;
+                        }
+            }
+        }
+    }
+    return got;
+}
+/* rename a crash's thread to match its numbers / fixed status (only when the name changed: Discord allows
+   2 renames per 10 minutes per thread) */
+static void cg_rename(const CrashGrp *g, const wchar_t *hdr, int force) {
+    char name[160], body[400] = "{\"name\":\"";
+    wchar_t ip[MAX_PATH], wt[24], old[200], wn[160], url[300];
+    if (!g->tid[0]) return;
+    cg_name(g, name, sizeof(name));
+    pub_path(L"publisher.ini", ip);
+    MultiByteToWideChar(CP_UTF8, 0, g->tid, -1, wt, 24);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 160);
+    { wchar_t fp[12]; char k[9]; crash_key(wn, k); MultiByteToWideChar(CP_UTF8, 0, k, -1, fp, 12); wcscpy(wn, fp); } /* ini files can't keep emoji: compare a fingerprint */
+    GetPrivateProfileStringW(L"threads", wt, L"", old, 200, ip);
+    if (!force && !wcscmp(old, wn)) return;
+    json_cat(body, sizeof(body) - 40, name);
+    strcat(body, cg_came_back(g) ? "\",\"archived\":false}" : "\"}");
+    wchar_t h2[500];
+    wsprintfW(h2, L"%sContent-Type: application/json\r\n", hdr);
+    wsprintfW(url, L"%S/channels/%s", discord_api(), wt);
+    int st = https_req(L"PATCH", url, h2, body, (DWORD)strlen(body), NULL, NULL, 0);
+    SecureZeroMemory(h2, sizeof(h2));
+    if (st == 200) WritePrivateProfileStringW(L"threads", wt, wn, ip);
+}
 static int health_load(void) {
-    char tok[200], chan[40], *js = NULL, before[40] = "";
-    wchar_t ip[MAX_PATH], wchan[40];
+    char chan[40], *js = NULL, before[40] = "";
+    wchar_t hdr[400];
     g_nhv = 0;
     g_hlth_msgs = 0;
-    pub_path(L"publisher.ini", ip);
-    GetPrivateProfileStringW(L"publisher", L"report_channel", L"", wchan, 40, ip);
-    WideCharToMultiByte(CP_UTF8, 0, wchan, -1, chan, sizeof(chan), NULL, NULL);
-    if (!chan[0] || !secret_load(SECRET_BOT, tok, sizeof(tok))) { g_hlsetup = 1; wcscpy(g_hlstatus, L"Connect a Discord bot that can read your bug-report channel (one-time setup)."); return 0; }
-    wchar_t hdr[400];
-    { wchar_t wt[200]; MultiByteToWideChar(CP_UTF8, 0, tok, -1, wt, 200); wsprintfW(hdr, L"Authorization: Bot %s\r\n", wt); SecureZeroMemory(wt, sizeof(wt)); }
-    SecureZeroMemory(tok, sizeof(tok));
+    g_ncg = 0;
+    g_hlnote[0] = 0;
+    if (!bot_header(hdr, chan)) { g_hlsetup = 1; wcscpy(g_hlstatus, L"Connect a Discord bot that can read your bug-report channel (one-time setup)."); return 0; }
     for (int page = 0; page < 10; page++) { /* up to 1000 messages, newest first */
         wchar_t url[400];
         wsprintfW(url, L"%S/channels/%S/messages?limit=100%S%S", discord_api(), chan, before[0] ? "&before=" : "", before);
@@ -6859,83 +8279,363 @@ static int health_load(void) {
             free(js);
             break;
         }
-        int depth = 0, instr = 0, got = 0;
-        const char *start = NULL;
-        for (const char *c = js; *c; c++) {
-            if (instr) { if (*c == '\\' && c[1]) c++; else if (*c == '"') instr = 0; continue; }
-            if (*c == '"') { instr = 1; continue; }
-            if (*c == '{') { if (++depth == 1) start = c; }
-            else if (*c == '}' && --depth == 0 && start) {
-                const char *e = c + 1;
-                static char content[2400], desc[2400], foot[200], date[40];
-                content[0] = desc[0] = foot[0] = date[0] = 0;
-                jstr(jkey(start, e, "id"), before, sizeof(before)); /* the last one is the oldest: next page starts there */
-                jstr(jkey(start, e, "content"), content, sizeof(content));
-                jstr(jkey(start, e, "timestamp"), date, sizeof(date));
-                date[10] = 0;
-                const char *em = jkey(start, e, "embeds");
-                if (em) { jstr(jkey(em, e, "description"), desc, sizeof(desc)); const char *ft = jkey(em, e, "footer"); if (ft) jstr(jkey(ft, e, "text"), foot, sizeof(foot)); }
-                got++;
-                g_hlth_msgs++;
-                /* what kind */
-                int kind = -1;
-                if (strstr(content, "Crash (automatic)") || strstr(content, "App crash (automatic)")) kind = 0;
-                else if (strstr(content, "Update undone (automatic)")) kind = 2;
-                else if (strstr(content, "Error (automatic)")) kind = 1;
-                else if (strstr(content, "Roblox crash (automatic)")) kind = 4;
-                else if (strstr(content, "**Problem report**")) kind = 3;
-                else if (strstr(content, "Tester: looks good")) kind = 5;
-                else if (strstr(content, "**Usage**")) kind = 6;
-                if (kind < 0) { start = NULL; continue; }
-                /* which version: the first " v1.2.3" */
-                char ver[16] = "";
-                for (const char *q = content; (q = strstr(q, " v")); q++)
-                    if (q[2] >= '0' && q[2] <= '9') { int k = 0; q += 2; while ((isdigit((unsigned char)*q) || *q == '.') && k < 15) ver[k++] = *q++; ver[k] = 0; break; }
-                if (!ver[0]) { start = NULL; continue; }
-                /* which PC */
-                char pc[24] = "";
-                grab_after(foot, "install id ", " ", pc, sizeof(pc));
-                if (!pc[0]) grab_after(content, "id `", "`", pc, sizeof(pc));
-                if (!pc[0]) grab_after(content, "user `", "`", pc, sizeof(pc));
-                /* crash: where it crashed (first line of "What happened") */
-                wchar_t rw[120] = L"";
-                if (kind == 0) {
-                    char r[300];
-                    grab_after(desc, "**What happened**\n", "\n", r, sizeof(r));
-                    if (!r[0]) grab_after(content, "**What happened:** ", "\n", r, sizeof(r));
-                    MultiByteToWideChar(CP_UTF8, 0, r, -1, rw, 120);
-                    rw[119] = 0;
-                }
-                hv_add(ver, kind, pc, rw, date);
-                if (kind == 6) { /* usage line: "start 0.4 s" */
-                    const char *q = strstr(content, "start ");
-                    int a = 0, b = 0;
-                    if (q && sscanf(q + 6, "%d.%d s", &a, &b) >= 1 && (a || b))
-                        for (int k = 0; k < g_nhv; k++)
-                            if (!strcmp(g_hver[k].ver, ver)) {
-                                int ms = a * 1000 + b * 100;
-                                g_hver[k].st_sum += ms;
-                                g_hver[k].st_n++;
-                                if (ms > g_hver[k].st_max) g_hver[k].st_max = ms;
-                            }
-                }
-                start = NULL;
-            }
-        }
+        int got = hl_parse(js, before, 0);
         free(js);
         js = NULL;
         if (got < 100) break;
     }
+    {   /* the server, for "Open in Discord" links */
+        wchar_t url[300];
+        wsprintfW(url, L"%S/channels/%S", discord_api(), chan);
+        if (https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 256 * 1024) == 200 && js) jstr(jkey(js, NULL, "guild_id"), g_guild, sizeof(g_guild));
+        free(js);
+        js = NULL;
+    }
+    /* crash threads: read them (new reports of a known crash go there), and start one for each new crash */
+    char *map = NULL, sha[80];
+    int gst = repo_get(L"crash-threads.txt", &map, sha), map_changed = 0, made = 0, nthreads = 0;
+    if (map) {
+        for (char *l = map; *l;) {
+            char *e = strchr(l, '\n'), key[12] = "", tid[24] = "";
+            if (*l != '#' && sscanf(l, "%11s %23s", key, tid) == 2 && strlen(key) == 8 && nthreads < 30) {
+                wchar_t url[300];
+                nthreads++;
+                wsprintfW(url, L"%S/channels/%S/messages?limit=100", discord_api(), tid);
+                if (https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 16 * 1024 * 1024) == 200 && js) hl_parse(js, NULL, 1);
+                free(js);
+                js = NULL;
+                CrashGrp *g = cg_find(key);
+                if (g) lstrcpynA(g->tid, tid, 24);
+            }
+            l = e ? e + 1 : l + strlen(l);
+        }
+    }
+    if (gst == -1) wcscpy(g_hlnote, L"Paste your GitHub token in the publisher so crashes can be grouped into threads.");
+    else if (map) {
+        for (int i = 0; i < g_ncg && made < 8; i++) {
+            CrashGrp *g = &g_cg[i];
+            if (g->tid[0] || !g->msgid[0]) continue;
+            char name[160], body[400] = "{\"name\":\"", *rj = NULL;
+            cg_name(g, name, sizeof(name));
+            json_cat(body, sizeof(body) - 60, name);
+            strcat(body, "\",\"auto_archive_duration\":10080}");
+            wchar_t url[300], h2[500];
+            wsprintfW(h2, L"%sContent-Type: application/json\r\n", hdr);
+            wsprintfW(url, L"%S/channels/%S/messages/%S/threads", discord_api(), chan, g->msgid);
+            int st = https_req(L"POST", url, h2, body, (DWORD)strlen(body), &rj, NULL, 256 * 1024);
+            SecureZeroMemory(h2, sizeof(h2));
+            if ((st == 200 || st == 201) && rj) jstr(jkey(rj, NULL, "id"), g->tid, sizeof(g->tid));
+            else if (st == 400 && rj && strstr(rj, "160004")) lstrcpynA(g->tid, g->msgid, 24); /* already has one: same id as the message */
+            else if (st == 403) { wcscpy(g_hlnote, L"To group crashes, give the bot Create Public Threads, Send Messages in Threads and Manage Threads."); free(rj); break; }
+            free(rj);
+            if (g->tid[0]) {
+                char line[200], r[120];
+                WideCharToMultiByte(CP_UTF8, 0, g->reason, -1, r, sizeof(r), NULL, NULL);
+                for (char *q = r; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+                snprintf(line, sizeof(line), "%s %s  # %s\n", g->key, g->tid, r);
+                size_t L = strlen(map);
+                char *nm = (char *)realloc(map, L + strlen(line) + 2);
+                if (!nm) break;
+                map = nm;
+                if (L && map[L - 1] != '\n') strcat(map, "\n");
+                strcat(map, line);
+                map_changed = 1;
+                made++;
+                wchar_t ip[MAX_PATH], wt[24], wn[160];
+                pub_path(L"publisher.ini", ip);
+                MultiByteToWideChar(CP_UTF8, 0, g->tid, -1, wt, 24);
+                MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 160);
+                { char k[9]; crash_key(wn, k); MultiByteToWideChar(CP_UTF8, 0, k, -1, wn, 160); }
+                WritePrivateProfileStringW(L"threads", wt, wn, ip);
+            }
+        }
+        if (map_changed) {
+            if (!map[0] || map[0] != '#') { /* a note at the top for anyone reading the repo */
+                const char *hd = "# Crash key -> Discord thread. Kept by the publisher; the app posts repeat crashes into the thread.\n";
+                char *nm = (char *)malloc(strlen(map) + strlen(hd) + 1);
+                if (nm) { strcpy(nm, hd); strcat(nm, map); free(map); map = nm; }
+            }
+            int st = repo_put(L"crash-threads.txt", map, sha, "Update crash threads");
+            if (st != 200 && st != 201) wsprintfW(g_hlnote, L"Made %d crash thread%s, but GitHub didn't save the list (HTTP %d). Refresh to try again.", made, made == 1 ? L"" : L"s", st);
+            else log_info(L"publisher: made %d crash thread(s)", made);
+        }
+        int renames = 0;
+        for (int i = 0; i < g_ncg && renames < 8; i++)
+            if (g_cg[i].tid[0]) { cg_rename(&g_cg[i], hdr, 0); renames++; }
+    }
+    free(map);
     SecureZeroMemory(hdr, sizeof(hdr));
     /* newest version first */
     for (int i = 0; i < g_nhv; i++)
         for (int k = i + 1; k < g_nhv; k++)
             if (ver_cmp_s(g_hver[k].ver, g_hver[i].ver) > 0) { HealthVer t = g_hver[i]; g_hver[i] = g_hver[k]; g_hver[k] = t; }
     g_hlsetup = 0;
-    wsprintfW(g_hlstatus, L"Read the last %d messages in the report channel.%s", g_hlth_msgs, g_nhv ? L"" : L" No reports or usage lines in them yet.");
+    int back = 0, thr = 0;
+    for (int i = 0; i < g_ncg; i++) { back += cg_came_back(&g_cg[i]); thr += g_cg[i].tid[0] != 0; }
+    if (back) wsprintfW(g_hlstatus, L"%d crash%s you marked fixed came back! Read %d messages.", back, back == 1 ? L"" : L"es", g_hlth_msgs);
+    else wsprintfW(g_hlstatus, L"Read %d messages: %d kind%s of crash/error, %d with a thread.%s", g_hlth_msgs, g_ncg, g_ncg == 1 ? L"" : L"s", thr,
+                   g_nhv ? L"" : L" No reports or usage lines yet.");
     return 1;
 }
+
+/* ================= Auto-pause (publisher) =================
+   While the publisher is open it checks every 5 minutes: if the newest release is less than an hour old and
+   3 or more PCs crashed on it (or had it undone), it pauses it: GitHub makes the previous version the latest
+   again, the version goes in pulled.txt (apps on it go back, nobody new gets it), and the bot says so in the
+   report channel. History > Release to everyone un-pauses it. On/off in Health. */
+#define AP_PCS 3
+#define AP_WINDOW_S 3600
+static volatile LONG g_hl_busy, g_ap_busy;
+static int autopause_on(void) {
+    wchar_t ip[MAX_PATH];
+    pub_path(L"publisher.ini", ip);
+    return GetPrivateProfileIntW(L"publisher", L"auto_pause", 1, ip) != 0;
+}
+static void autopause_set(int on) {
+    wchar_t ip[MAX_PATH];
+    pub_path(L"publisher.ini", ip);
+    WritePrivateProfileStringW(L"publisher", L"auto_pause", on ? L"1" : L"0", ip);
+}
+/* remove / add "v1.2.3" lines in pulled.txt (in the repo, with your token) */
+static void pulled_remove(const char *ver) {
+    char *t = NULL, sha[80], key[40];
+    if (repo_get(L"pulled.txt", &t, sha) != 200 || !t) { free(t); return; }
+    snprintf(key, sizeof(key), "v%s", ver[0] == 'v' ? ver + 1 : ver);
+    if (!list_has(t, key, NULL, 0)) { free(t); return; }
+    char *o = (char *)malloc(strlen(t) + 1);
+    if (!o) { free(t); return; }
+    int on = 0;
+    for (char *l = t; *l;) {
+        char *e = strchr(l, '\n');
+        size_t L = e ? (size_t)(e - l + 1) : strlen(l);
+        if (!(_strnicmp(l, key, strlen(key)) == 0 && (l[strlen(key)] == ' ' || l[strlen(key)] == '\t' || l[strlen(key)] == '\r' || l[strlen(key)] == '\n' || !l[strlen(key)]))) {
+            memcpy(o + on, l, L);
+            on += (int)L;
+        }
+        l += L;
+    }
+    o[on] = 0;
+    if (repo_put(L"pulled.txt", o, sha, "Un-pause a version") / 100 == 2) log_info(L"publisher: v%S is no longer paused", key + 1);
+    free(o);
+    free(t);
+}
+static int pulled_add(const char *ver, const char *why) {
+    char *t = NULL, sha[80], line[300];
+    int st = repo_get(L"pulled.txt", &t, sha);
+    if (st != 200 && st != 404) { free(t); return 0; }
+    if (!t) t = _strdup("");
+    snprintf(line, sizeof(line), "v%s  # %s\n", ver, why);
+    char *o = (char *)malloc(strlen(t) + strlen(line) + 200);
+    if (!o) { free(t); return 0; }
+    strcpy(o, t[0] ? t : "# Paused versions: apps don't install these, and apps on one go back to the newest version that isn't paused.\n");
+    if (o[0] && o[strlen(o) - 1] != '\n') strcat(o, "\n");
+    strcat(o, line);
+    int ok = repo_put(L"pulled.txt", o, sha, "Pause a version") / 100 == 2;
+    free(o);
+    free(t);
+    return ok;
+}
+/* "2026-12-11T23:15:00Z" -> seconds */
+static long long iso_secs(const char *s) {
+    SYSTEMTIME t = {0};
+    FILETIME f;
+    if (sscanf(s, "%4hu-%2hu-%2huT%2hu:%2hu:%2hu", &t.wYear, &t.wMonth, &t.wDay, &t.wHour, &t.wMinute, &t.wSecond) != 6) return 0;
+    if (!SystemTimeToFileTime(&t, &f)) return 0;
+    return (long long)((((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000000ull);
+}
+static long long now_secs(void) {
+    FILETIME f;
+    GetSystemTimeAsFileTime(&f);
+    return (long long)((((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000000ull);
+}
+/* the check. Returns 1 if it paused a version (g_ap_msg says what happened). */
+static int autopause_check(void) {
+    wchar_t hdr[800], url[400];
+    char *js = NULL, tag[40] = "", prev[40] = "", id[30] = "", pid[30] = "", pub[40] = "";
+    g_ap_msg[0] = 0;
+    if (!autopause_on() || !gh_auth_header(hdr, 800, L"Content-Type: application/json\r\n")) return 0;
+    wsprintfW(url, L"%s/repos/%s/releases?per_page=10", gh_api(), UPDATE_REPO);
+    int st = https_req(L"GET", url, hdr, NULL, 0, &js, NULL, 4 * 1024 * 1024);
+    if (st != 200 || !js) { free(js); SecureZeroMemory(hdr, sizeof(hdr)); return 0; }
+    {   /* the newest release (not a test build) and the one before it */
+        int depth = 0, instr = 0, seen = 0;
+        const char *start = NULL;
+        for (const char *c = js; *c && seen < 2; c++) {
+            if (instr) { if (*c == '\\' && c[1]) c++; else if (*c == '"') instr = 0; continue; }
+            if (*c == '"') { instr = 1; continue; }
+            if (*c == '{') { if (++depth == 1) start = c; }
+            else if (*c == '}' && --depth == 0 && start) {
+                const char *e = c + 1, *pr = jkey(start, e, "prerelease"), *dr = jkey(start, e, "draft");
+                char t[40] = "", i[30] = "";
+                jstr(jkey(start, e, "tag_name"), t, sizeof(t));
+                const char *iv = jkey(start, e, "id");
+                if (iv) { int k = 0; while (isdigit((unsigned char)iv[k]) && k < 29) { i[k] = iv[k]; k++; } i[k] = 0; }
+                int is_pre = pr && !strncmp(pr, "true", 4), is_draft = dr && !strncmp(dr, "true", 4);
+                if (!seen && !is_draft) {
+                    if (is_pre) break; /* the newest is a test build (or already paused): nothing to watch */
+                    lstrcpynA(tag, t, sizeof(tag)); lstrcpynA(id, i, sizeof(id));
+                    jstr(jkey(start, e, "published_at"), pub, sizeof(pub));
+                    seen = 1;
+                } else if (seen && !is_pre && !is_draft) { lstrcpynA(prev, t, sizeof(prev)); lstrcpynA(pid, i, sizeof(pid)); seen = 2; }
+                start = NULL;
+            }
+        }
+    }
+    free(js);
+    js = NULL;
+    long long age = now_secs() - iso_secs(pub);
+    int window = AP_WINDOW_S;
+#ifdef CH_TEST
+    { wchar_t t[16]; if (GetEnvironmentVariableW(L"CH_AP_WINDOW", t, 16)) window = _wtoi(t); }
+#endif
+    wchar_t ip[MAX_PATH], wtag[40], done[8];
+    pub_path(L"publisher.ini", ip);
+    MultiByteToWideChar(CP_UTF8, 0, tag, -1, wtag, 40);
+    GetPrivateProfileStringW(L"paused", wtag, L"", done, 8, ip);
+#ifdef CH_TEST
+    log_info(L"test autopause: newest %S published %S (%d s ago), before it %S, already paused %s", tag, pub, (int)age, prev, done);
+#endif
+    if (!tag[0] || !pub[0] || age < 0 || age > window || done[0] || !prev[0]) { SecureZeroMemory(hdr, sizeof(hdr)); return 0; }
+    /* how many PCs crashed / had it undone (the same count Health shows) */
+    if (InterlockedCompareExchange(&g_hl_busy, 1, 0)) { SecureZeroMemory(hdr, sizeof(hdr)); return 0; }
+    int loaded = health_load();
+    InterlockedExchange(&g_hl_busy, 0);
+    if (g_hldlg) InvalidateRect(g_hldlg, NULL, FALSE);
+    if (!loaded) { SecureZeroMemory(hdr, sizeof(hdr)); return 0; }
+    const char *v = tag[0] == 'v' ? tag + 1 : tag;
+    int pcs = 0;
+    for (int i = 0; i < g_nhv; i++)
+        if (!strcmp(g_hver[i].ver, v)) {
+            HealthVer *h = &g_hver[i];
+            pcs = h->npc[0];
+            for (int k = 0; k < h->npc[2]; k++) { /* undone on a PC that didn't also crash */
+                int dup = 0;
+                for (int m = 0; m < h->npc[0]; m++) if (!strcmp(h->pcs[0][m], h->pcs[2][k])) dup = 1;
+                pcs += !dup;
+            }
+        }
+    log_info(L"auto-pause: %S is %d min old, %d PC(s) crashed or undid it", tag, (int)(age / 60), pcs);
+    if (pcs < AP_PCS) { SecureZeroMemory(hdr, sizeof(hdr)); return 0; }
+    /* pause it */
+    char pb[300], *r = NULL;
+    snprintf(pb, sizeof(pb), "{\"prerelease\":true,\"make_latest\":\"false\",\"name\":\"Crosshair Overlay %s (paused)\"}", tag);
+    wsprintfW(url, L"%s/repos/%s/releases/%S", gh_api(), UPDATE_REPO, id);
+    int s1 = https_req(L"PATCH", url, hdr, pb, (DWORD)strlen(pb), &r, NULL, 1024 * 1024);
+    free(r); r = NULL;
+    strcpy(pb, "{\"make_latest\":\"true\"}");
+    wsprintfW(url, L"%s/repos/%s/releases/%S", gh_api(), UPDATE_REPO, pid);
+    https_req(L"PATCH", url, hdr, pb, (DWORD)strlen(pb), &r, NULL, 1024 * 1024);
+    free(r);
+    SecureZeroMemory(hdr, sizeof(hdr));
+    char why[200], today[11];
+    today_ymd(today);
+    snprintf(why, sizeof(why), "paused automatically %s: %d PCs crashed in its first hour", today, pcs);
+    int s2 = pulled_add(v, why);
+    WritePrivateProfileStringW(L"paused", wtag, L"1", ip);
+    {   /* say it in the report channel */
+        wchar_t bh[400];
+        char chan[40];
+        if (bot_header(bh, chan)) {
+            char msg[500], body[800], *rj = NULL;
+            wchar_t h2[500], u2[300];
+            snprintf(msg, sizeof(msg), "\xE2\x8F\xB8\xEF\xB8\x8F **%s paused automatically.** %d PCs crashed in its first hour. Players' apps go back to %s. "
+                                       "To un-pause it: publisher > History > Release to everyone.", tag, pcs, prev);
+            strcpy(body, "{\"content\":\"");
+            json_cat(body, sizeof(body) - 60, msg);
+            strcat(body, "\",\"allowed_mentions\":{\"parse\":[]}}");
+            wsprintfW(h2, L"%sContent-Type: application/json\r\n", bh);
+            wsprintfW(u2, L"%S/channels/%S/messages", discord_api(), chan);
+            https_req(L"POST", u2, h2, body, (DWORD)strlen(body), &rj, NULL, 64 * 1024);
+            free(rj);
+            SecureZeroMemory(h2, sizeof(h2));
+            SecureZeroMemory(bh, sizeof(bh));
+        }
+    }
+    _snwprintf(g_ap_msg, 500, L"Auto-pause: %S was paused, because %d PCs crashed in its first hour. Players' apps go back to %S%s. "
+                              L"Fix it and publish a new version, or un-pause it from History.", tag, pcs, prev,
+               s1 / 100 == 2 && s2 ? L"" : L" (GitHub didn't take every change: check History)");
+    log_warn(L"%s", g_ap_msg);
+    return 1;
+}
+static DWORD WINAPI autopause_thread(LPVOID p) {
+    (void)p;
+    int r = autopause_check();
+    if (g_pdlg) PostMessageW(g_pdlg, WM_AUTOPAUSE, r, 0);
+    InterlockedExchange(&g_ap_busy, 0);
+    return 0;
+}
+static void autopause_kick(void) {
+    if (!autopause_on() || InterlockedCompareExchange(&g_ap_busy, 1, 0)) return;
+    HANDLE t = CreateThread(NULL, 0, autopause_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t); else InterlockedExchange(&g_ap_busy, 0);
+}
+/* Click on a crash line: mark it fixed / not fixed, or open its thread. */
+static void cg_menu(HWND h, const char *key) {
+    CrashGrp *g = cg_find(key);
+    if (!g) return;
+    char fv[16];
+    int fixed = fixed_get(key, fv);
+    wchar_t a[120], b[120];
+    HMENU m = CreatePopupMenu();
+    if (fixed) {
+        wsprintfW(a, L"Not fixed after all (it was marked fixed after v%S)", fv);
+        AppendMenuW(m, MF_STRING, 1, a);
+        if (cg_came_back(g)) { wsprintfW(b, L"Fixed again (after v%S)", g->maxver); AppendMenuW(m, MF_STRING, 3, b); }
+    } else {
+        wsprintfW(a, L"Mark as fixed (it shouldn't happen after v%S)", g->maxver);
+        AppendMenuW(m, MF_STRING, 3, a);
+    }
+    AppendMenuW(m, MF_STRING | (g->tid[0] && g_guild[0] ? 0 : MF_GRAYED), 2, L"Open its thread in Discord");
+    POINT p;
+    GetCursorPos(&p);
+    int r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, NULL);
+    DestroyMenu(m);
+    if (r == 2) {
+        wchar_t url[200];
+        wsprintfW(url, L"https://discord.com/channels/%S/%S", g_guild, g->tid);
+        ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+        return;
+    }
+    if (r != 1 && r != 3) return;
+    fixed_set(key, r == 3 ? g->maxver : NULL);
+    log_info(r == 3 ? L"publisher: marked crash %S fixed after v%S" : L"publisher: crash %S not fixed after all%S", key, r == 3 ? g->maxver : "");
+    wchar_t hdr[400];
+    char chan[40];
+    if (g->tid[0] && bot_header(hdr, chan)) { /* say it in the thread and rename it */
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+        char body[300], msg[200];
+        if (r == 3) snprintf(msg, sizeof(msg), "\xE2\x9C\x85 Marked as fixed after v%s. If it shows up in a newer version, this thread will say it came back.", g->maxver);
+        else snprintf(msg, sizeof(msg), "\xE2\x86\xA9\xEF\xB8\x8F Not fixed after all.");
+        strcpy(body, "{\"content\":\"");
+        json_cat(body, sizeof(body) - 40, msg);
+        strcat(body, "\",\"allowed_mentions\":{\"parse\":[]}}");
+        wchar_t url[300], h2[500];
+        wsprintfW(h2, L"%sContent-Type: application/json\r\n", hdr);
+        wsprintfW(url, L"%S/channels/%S/messages", discord_api(), g->tid);
+        https_req(L"POST", url, h2, body, (DWORD)strlen(body), NULL, NULL, 0);
+        SecureZeroMemory(h2, sizeof(h2));
+        cg_rename(g, hdr, 0);
+        SecureZeroMemory(hdr, sizeof(hdr));
+    }
+    InvalidateRect(h, NULL, FALSE);
+}
 static void hl_layout(void);
+/* the "Test bot" results: a mark and a line per check */
+static void ht_paint(HDC dc, int x0, int y, int x1) {
+    rd_text(dc, x0, y, x1, y + dpx(22), L"Bot test", F_BOLD, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    y += dpx(28);
+    for (int i = 0; i < g_htn; i++) {
+        COLORREF c = g_htok[i] == 1 ? RGB(46, 204, 113) : g_htok[i] == 2 ? C_WARN : RGB(240, 90, 75);
+        RECT d = {x0 + dpx(2), y + dpx(5), x0 + dpx(12), y + dpx(15)};
+        rd_rrect(dc, &d, dpx(10), c, c);
+        RECT m = {x0 + dpx(22), 0, x1, 0};
+        HGDIOBJ of = SelectObject(dc, F_SMALL);
+        DrawTextW(dc, g_ht[i], -1, &m, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(dc, of);
+        rd_text(dc, x0 + dpx(22), y, x1, y + m.bottom + dpx(4), g_ht[i], F_SMALL, g_htok[i] == 1 ? C_TEXT : c, DT_LEFT | DT_WORDBREAK);
+        y += m.bottom + dpx(10);
+    }
+}
 static void hl_paint(HWND h) {
     PAINTSTRUCT ps;
     HDC wdc = BeginPaint(h, &ps);
@@ -6950,12 +8650,28 @@ static void hl_paint(HWND h) {
     SetBkMode(dc, TRANSPARENT);
     int pad = dpx(26), w = cr.right;
     rd_text(dc, pad, dpx(20), w - pad, dpx(52), L"Health", F_HEAD, C_TEXT, DT_LEFT | DT_SINGLELINE);
-    rd_text(dc, pad, dpx(54), w - pad, dpx(76), g_hlstatus, F_SMALL, C_MUTED, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    {
+        COLORREF bc;
+        const wchar_t *bl = gw_label(&bc);
+        rd_text(dc, pad + dpx(120), dpx(26), w - pad, dpx(48), bl, F_SMALL, bc == C_DIM ? C_MUTED : bc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SIZE z = {0};
+        HGDIOBJ of = SelectObject(dc, F_SMALL);
+        GetTextExtentPoint32W(dc, bl, lstrlenW(bl), &z);
+        SelectObject(dc, of);
+        RECT d = {w - pad - z.cx - dpx(16), dpx(33), w - pad - z.cx - dpx(8), dpx(41)};
+        rd_rrect(dc, &d, dpx(8), bc, bc);
+    }
+    rd_text(dc, pad, dpx(54), g_hlsetup ? w - pad : g_hlap.left - dpx(10), dpx(76), g_hlstatus, F_SMALL, C_MUTED, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (!g_hlsetup) { /* auto-pause on/off */
+        int on = autopause_on();
+        rd_text(dc, g_hlap.left, g_hlap.top, g_hlap.right, g_hlap.bottom, on ? L"Auto-pause bad releases: on" : L"Auto-pause bad releases: off",
+                F_SMALL, g_hlhov == HL_AP ? C_TEXT : on ? C_ACCLT : C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
     if (g_hlsetup) {
         static const wchar_t *STEPS[] = {
             L"Go to discord.com/developers/applications \x2192 New Application (call it e.g. \"Crosshair Health\").",
             L"Bot \x2192 Reset Token \x2192 copy it. On the same page turn on \"Message Content Intent\".",
-            L"OAuth2 \x2192 URL Generator: tick \"bot\", then \"View Channels\" + \"Read Message History\". Open the link and add it to your server.",
+            L"OAuth2 \x2192 URL Generator: tick \"bot\", then View Channels, Read Message History, Create Public Threads, Send Messages in Threads, Manage Threads. Open the link, add it to your server.",
             L"In Discord: Settings \x2192 Advanced \x2192 Developer Mode on. Right-click your bug-report channel \x2192 Copy Channel ID.",
             L"Paste both below and click Save. The token is stored encrypted on this PC only, like your GitHub token."};
         for (int i = 0; i < 5; i++) {
@@ -6973,6 +8689,17 @@ static void hl_paint(HWND h) {
         rd_rrect(dc, &g_hlchanbox, dpx(10), C_CARD, C_BORDER);
         rd_rrect(dc, &g_hlsave, dpx(16), g_hlhov == HL_SAVE ? C_ACCHI : C_ACCENT, g_hlhov == HL_SAVE ? C_ACCHI : C_ACCENT);
         rd_text(dc, g_hlsave.left, g_hlsave.top, g_hlsave.right, g_hlsave.bottom, L"Save & load", F_BOLD, C_ONACC, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hltest, dpx(16), g_hlhov == HL_TEST ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hltest.left, g_hltest.top, g_hltest.right, g_hltest.bottom, L"Test bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (g_htview) ht_paint(dc, pad, g_hlsave.bottom + dpx(14), w - pad);
+    } else if (g_htview) {
+        ht_paint(dc, pad, dpx(92), w - pad);
+        rd_rrect(dc, &g_hlrefresh, dpx(16), g_hlhov == HL_REFRESH ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hlrefresh.left, g_hlrefresh.top, g_hlrefresh.right, g_hlrefresh.bottom, L"Back", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hlchange, dpx(16), g_hlhov == HL_CHANGE ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hlchange.left, g_hlchange.top, g_hlchange.right, g_hlchange.bottom, L"Change bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hltest2, dpx(16), g_hlhov == HL_TEST ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hltest2.left, g_hltest2.top, g_hltest2.right, g_hltest2.bottom, L"Test again", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
         /* header */
         static const wchar_t *COLS[] = {L"Players", L"Crashes", L"Errors", L"Undone", L"Reports", L"Roblox", L"Tester OK", L"Startup"};
@@ -6983,6 +8710,10 @@ static void hl_paint(HWND h) {
         for (int i = 0; i < g_nhv && y < cr.bottom - dpx(110); i++) {
             HealthVer *hv = &g_hver[i];
             int bad = hv->npc[0] >= 2 || hv->n[2] >= 1, warn = !bad && (hv->n[0] || hv->n[1] || hv->n[3] || hv->n[4]);
+            for (int k = 0; k < 3 && !bad; k++) {
+                char fv[16];
+                if (hv->rkey[k][0] && fixed_get(hv->rkey[k], fv) && ver_cmp_s(hv->ver, fv) > 0) bad = 1; /* a fixed crash came back */
+            }
             RECT rr = {pad, y, w - pad, y + dpx(58)};
             rd_rrect(dc, &rr, dpx(12), C_CARD, C_BORDER);
             RECT dot = {rr.left + dpx(10), rr.top + dpx(13), rr.left + dpx(18), rr.top + dpx(21)};
@@ -7008,25 +8739,42 @@ static void hl_paint(HWND h) {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             wchar_t line[300];
+            COLORREF lc = bad ? RGB(240, 110, 95) : C_MUTED;
+            g_hlrowkey[i][0] = 0;
+            SetRectEmpty(&g_hlrow[i]);
             if (hv->reason[0][0]) {
                 int top = 0;
                 for (int k = 1; k < 3; k++) if (hv->rcount[k] > hv->rcount[top]) top = k;
-                wsprintfW(line, L"Most crashes: %s (%dx)", hv->reason[top], hv->rcount[top]);
+                char fv[16];
+                const char *key = hv->rkey[top];
+                if (key[0] && fixed_get(key, fv)) {
+                    if (ver_cmp_s(hv->ver, fv) > 0) { wsprintfW(line, L"Came back (fixed after v%S): %s (%dx)", fv, hv->reason[top], hv->rcount[top]); lc = RGB(240, 90, 75); }
+                    else { wsprintfW(line, L"Fixed: %s (%dx)", hv->reason[top], hv->rcount[top]); lc = RGB(46, 204, 113); }
+                } else wsprintfW(line, L"Top problem: %s (%dx)", hv->reason[top], hv->rcount[top]);
+                if (key[0] && cg_find(key)) { /* clickable: mark fixed / open thread */
+                    lstrcpynA(g_hlrowkey[i], key, 9);
+                    SetRect(&g_hlrow[i], rr.left + dpx(20), rr.top + dpx(30), rr.right - dpx(8), rr.bottom - dpx(4));
+                    if (g_hlhov == HL_ROW + i) { RECT hr = g_hlrow[i]; rd_rrect(dc, &hr, dpx(6), C_HOVER, C_HOVER); }
+                }
             } else if (bad) wcscpy(line, L"An update was undone on a player's PC. Check the Undone reports in Discord.");
             else if (warn) wcscpy(line, L"A few problems, see the reports in Discord.");
             else if (hv->st_max > 5000) wsprintfW(line, L"Starting up is slow on some PCs (up to %d.%d s).", hv->st_max / 1000, hv->st_max % 1000 / 100);
             else wcscpy(line, hv->npc[6] || hv->n[5] ? L"Looks healthy." : L"No crashes or reports.");
-            rd_text(dc, rr.left + dpx(26), rr.top + dpx(30), rr.right - dpx(12), rr.bottom - dpx(6), line, F_SMALL, bad ? RGB(240, 110, 95) : C_MUTED,
+            rd_text(dc, rr.left + dpx(26), rr.top + dpx(30), rr.right - dpx(12), rr.bottom - dpx(6), line, F_SMALL, lc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += dpx(64);
         }
+        for (int i = g_nhv; i < NHV; i++) { SetRectEmpty(&g_hlrow[i]); g_hlrowkey[i][0] = 0; }
+        if (g_hlnote[0]) rd_text(dc, pad, cr.bottom - dpx(124), w - pad, cr.bottom - dpx(100), g_hlnote, F_SMALL, C_WARN, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         rd_text(dc, pad, cr.bottom - dpx(98), w - pad, cr.bottom - dpx(66),
-                L"Players = different PCs that sent usage stats. \"2 (1 PC)\" = 2 reports from 1 PC. Startup = average time to get the crosshair on screen. Red = 2+ PCs crashed or an update was undone.",
+                L"Click a problem line to mark it fixed or open its Discord thread. Players = PCs that sent usage stats. \"2 (1 PC)\" = 2 reports from 1 PC. Red = 2+ PCs crashed, an update was undone, or a fixed crash came back.",
                 F_SMALL, C_DIM, DT_LEFT | DT_WORDBREAK);
         rd_rrect(dc, &g_hlrefresh, dpx(16), g_hlhov == HL_REFRESH ? C_HOVER : C_CARD, C_BORDER);
         rd_text(dc, g_hlrefresh.left, g_hlrefresh.top, g_hlrefresh.right, g_hlrefresh.bottom, L"Refresh", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         rd_rrect(dc, &g_hlchange, dpx(16), g_hlhov == HL_CHANGE ? C_HOVER : C_CARD, C_BORDER);
         rd_text(dc, g_hlchange.left, g_hlchange.top, g_hlchange.right, g_hlchange.bottom, L"Change bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hltest2, dpx(16), g_hlhov == HL_TEST ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hltest2.left, g_hltest2.top, g_hltest2.right, g_hltest2.bottom, L"Test bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     rd_rrect(dc, &g_hlclose, dpx(16), g_hlhov == HL_CLOSE ? C_HOVER : C_CARD, C_BORDER);
     rd_text(dc, g_hlclose.left, g_hlclose.top, g_hlclose.right, g_hlclose.bottom, L"Close", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -7041,6 +8789,11 @@ static int hl_hit(int x, int y) {
     POINT p = {x, y};
     if (PtInRect(&g_hlclose, p)) return HL_CLOSE;
     if (g_hlsetup && PtInRect(&g_hlsave, p)) return HL_SAVE;
+    if (g_hlsetup && PtInRect(&g_hltest, p)) return HL_TEST;
+    if (!g_hlsetup && PtInRect(&g_hltest2, p)) return HL_TEST;
+    if (!g_hlsetup && PtInRect(&g_hlap, p)) return HL_AP;
+    if (!g_hlsetup && !g_htview)
+        for (int i = 0; i < NHV; i++) if (g_hlrowkey[i][0] && PtInRect(&g_hlrow[i], p)) return HL_ROW + i;
     if (!g_hlsetup && PtInRect(&g_hlrefresh, p)) return HL_REFRESH;
     if (!g_hlsetup && PtInRect(&g_hlchange, p)) return HL_CHANGE;
     return -1;
@@ -7059,11 +8812,13 @@ static void hl_show_setup(int on) {
     InvalidateRect(g_hldlg, NULL, FALSE);
 }
 static void hl_reload(void) {
+    if (InterlockedCompareExchange(&g_hl_busy, 1, 0)) { wcscpy(g_hlstatus, L"Busy checking the newest release, try again in a moment."); InvalidateRect(g_hldlg, NULL, FALSE); return; }
     SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
     wcscpy(g_hlstatus, L"Reading the report channel...");
     InvalidateRect(g_hldlg, NULL, FALSE);
     UpdateWindow(g_hldlg);
     health_load();
+    InterlockedExchange(&g_hl_busy, 0);
     hl_show_setup(g_hlsetup);
 }
 static LRESULT CALLBACK hl_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -7091,8 +8846,37 @@ static LRESULT CALLBACK hl_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         int k = hl_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (k == HL_CLOSE) DestroyWindow(h);
-        else if (k == HL_REFRESH) hl_reload();
-        else if (k == HL_CHANGE) { wcscpy(g_hlstatus, L"Paste a new bot token (or leave it empty to keep the saved one) and the channel ID."); hl_show_setup(1); }
+        else if (k == HL_REFRESH) { g_htview = 0; hl_reload(); }
+        else if (k == HL_AP) {
+            int on = !autopause_on();
+            if (MessageBoxW(h, on ? L"Turn on auto-pause?\n\nWhile the publisher is open, a new release that crashes on 3 or more PCs in its first hour is paused: "
+                                     L"players' apps go back to the version before it, until you fix it or release it again from History."
+                                  : L"Turn off auto-pause?\n\nNew releases won't be paused automatically, however many PCs they crash on.",
+                            L"Health", MB_YESNO | MB_ICONQUESTION) == IDYES) { autopause_set(on); InvalidateRect(h, NULL, FALSE); }
+        }
+        else if (k >= HL_ROW && k < HL_ROW + NHV) cg_menu(h, g_hlrowkey[k - HL_ROW]);
+        else if (k == HL_TEST) {
+            char a[200] = "", c[40] = "";
+            if (g_hlsetup) { /* test what's typed in (empty = what's saved) */
+                wchar_t wt[200], wc[40];
+                GetWindowTextW(g_hltok, wt, 200);
+                GetWindowTextW(g_hlchan, wc, 40);
+                WideCharToMultiByte(CP_UTF8, 0, wt, -1, a, sizeof(a), NULL, NULL);
+                WideCharToMultiByte(CP_UTF8, 0, wc, -1, c, sizeof(c), NULL, NULL);
+                SecureZeroMemory(wt, sizeof(wt));
+            }
+            SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+            wcscpy(g_hlstatus, L"Testing the bot...");
+            InvalidateRect(h, NULL, FALSE);
+            UpdateWindow(h);
+            health_test(a, c);
+            SecureZeroMemory(a, sizeof(a));
+            int bad = 0;
+            for (int i = 0; i < g_htn; i++) if (!g_htok[i]) bad = 1;
+            wcscpy(g_hlstatus, bad ? L"The bot isn't fully set up yet, see below." : L"Bot test finished.");
+            InvalidateRect(h, NULL, FALSE);
+        }
+        else if (k == HL_CHANGE) { g_htview = 0; wcscpy(g_hlstatus, L"Paste a new bot token (or leave it empty to keep the saved one) and the channel ID."); hl_show_setup(1); }
         else if (k == HL_SAVE) {
             wchar_t wt[200], wc[40], ip[MAX_PATH];
             char a[200];
@@ -7106,10 +8890,12 @@ static LRESULT CALLBACK hl_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wt[0]) {
                 WideCharToMultiByte(CP_UTF8, 0, wt, -1, a, sizeof(a), NULL, NULL);
                 secret_save(SECRET_BOT, a);
+                gw_start(); /* reconnect with the new token */
                 SecureZeroMemory(a, sizeof(a));
                 SetWindowTextW(g_hltok, L"");
             }
             SecureZeroMemory(wt, sizeof(wt));
+            g_htview = 0;
             hl_reload();
         }
         return 0;
@@ -7135,13 +8921,16 @@ static void health_dialog(void) {
         wc.style = CS_DROPSHADOW;
         registered = RegisterClassW(&wc) != 0;
     }
-    int w = dpx(660), hh = dpx(720), pad = dpx(26);
+    int w = dpx(660), hh = dpx(780), pad = dpx(26);
     SetRect(&g_hltokbox, pad, dpx(326), w - pad, dpx(366));
     SetRect(&g_hlchanbox, pad, dpx(410), w - pad, dpx(450));
     SetRect(&g_hlsave, w - pad - dpx(160), dpx(470), w - pad, dpx(508));
     SetRect(&g_hlclose, w - pad - dpx(110), hh - dpx(56), w - pad, hh - dpx(18));
     SetRect(&g_hlrefresh, pad, hh - dpx(56), pad + dpx(110), hh - dpx(18));
     SetRect(&g_hlchange, pad + dpx(120), hh - dpx(56), pad + dpx(250), hh - dpx(18));
+    SetRect(&g_hltest2, pad + dpx(260), hh - dpx(56), pad + dpx(380), hh - dpx(18));
+    SetRect(&g_hlap, w - pad - dpx(220), dpx(54), w - pad, dpx(76));
+    SetRect(&g_hltest, w - pad - dpx(290), dpx(470), w - pad - dpx(170), dpx(508));
     RECT wa;
     GetWindowRect(g_pdlg, &wa);
     g_hldlg = CreateWindowExW(0, L"CrosshairHealth", L"Health", WS_POPUP | WS_SYSMENU,
@@ -7177,6 +8966,12 @@ static int publisher_main(void) {
         char a8[600];
         if (GetEnvironmentVariableW(L"CH_PUB_HOOK", tv, 600)) { WideCharToMultiByte(CP_UTF8, 0, tv, -1, a8, 600, NULL, NULL); secret_save(SECRET_HOOK, a8); }
         if (GetEnvironmentVariableW(L"CH_PUB_TOKEN", tv, 600)) { WideCharToMultiByte(CP_UTF8, 0, tv, -1, a8, 600, NULL, NULL); secret_save(SECRET_GH, a8); }
+        if (GetEnvironmentVariableW(L"CH_WHAT", tv, 600)) { /* "What changed?" against GitHub */
+            publish_dialog();
+            what_changed();
+            log_info(L"test what: status=%s", g_pstatus);
+            return 0;
+        }
         if (GetEnvironmentVariableW(L"CH_PUBLISH", tv, 600)) {
             PubJob *j = (PubJob *)calloc(1, sizeof(PubJob));
             wchar_t c[8] = L"0";
@@ -7184,6 +8979,7 @@ static int publisher_main(void) {
             exe_info(tv, j->ver, sizeof(j->ver), j->notes, sizeof(j->notes));
             GetEnvironmentVariableW(L"CH_PUB_CHAN", c, 8); j->chan = _wtoi(c);
             wcscpy(c, L"1"); GetEnvironmentVariableW(L"CH_PUB_PING", c, 8); j->ping = _wtoi(c);
+            { wchar_t tn[400]; if (GetEnvironmentVariableW(L"CH_PUB_TESTNOTE", tn, 400)) WideCharToMultiByte(CP_UTF8, 0, tn, -1, j->testnote, sizeof(j->testnote), NULL, NULL); }
             g_pub_busy = 1;
             publish_thread(j);
             log_info(L"test publish result: %s", g_pub_msg);
@@ -7191,10 +8987,23 @@ static int publisher_main(void) {
         }
         if (GetEnvironmentVariableW(L"CH_BOT", tv, 600)) { WideCharToMultiByte(CP_UTF8, 0, tv, -1, a8, 600, NULL, NULL); secret_save(SECRET_BOT, a8); }
         if (GetEnvironmentVariableW(L"CH_BOT_CHAN", tv, 600)) { wchar_t ip[MAX_PATH]; pub_path(L"publisher.ini", ip); WritePrivateProfileStringW(L"publisher", L"report_channel", tv, ip); }
+        if (GetEnvironmentVariableW(L"CH_AUTOPAUSE", tv, 600)) { /* one auto-pause check */
+            int r = autopause_check();
+            log_info(L"test autopause: %d %s", r, g_ap_msg);
+            return 0;
+        }
+
         if (GetEnvironmentVariableW(L"CH_HEALTH", tv, 600)) { /* open Health, log what it found, stay open CH_HEALTH ms */
             publish_dialog();
+            gw_start();
+            for (int i = 0; i < 100 && g_gw_state != 2 && g_gw_state != 3; i++) Sleep(100);
             health_dialog();
             log_info(L"test health: setup=%d msgs=%d vers=%d status=%s", g_hlsetup, g_hlth_msgs, g_nhv, g_hlstatus);
+            wchar_t tv2[8];
+            if (GetEnvironmentVariableW(L"CH_HEALTH_TEST", tv2, 8)) {
+                SendMessageW(g_hldlg, WM_LBUTTONDOWN, 0, MAKELPARAM((g_hlsetup ? g_hltest : g_hltest2).left + 5, (g_hlsetup ? g_hltest : g_hltest2).top + 5));
+                for (int i = 0; i < g_htn; i++) log_info(L"test bot: [%d] %s", g_htok[i], g_ht[i]);
+            }
             for (int i = 0; i < g_nhv; i++)
                 log_info(L"test health: v%S players=%d crash=%d/%d err=%d undone=%d rep=%d rbx=%d ok=%d reason=%s", g_hver[i].ver, g_hver[i].npc[6], g_hver[i].n[0], g_hver[i].npc[0],
                          g_hver[i].n[1], g_hver[i].n[2], g_hver[i].n[3], g_hver[i].n[4], g_hver[i].n[5], g_hver[i].reason[0]);
@@ -7216,6 +9025,25 @@ static int publisher_main(void) {
             log_info(L"test history done: %s", g_pstatus);
             return 0;
         }
+        if (GetEnvironmentVariableW(L"CH_INVITE", tv, 600)) { /* open Testers (uses up redeemed codes), "make" = make a code */
+            publish_dialog();
+            g_tkind = 0;
+            testers_dialog();
+            log_info(L"test invite: opened: %s", g_tstatus);
+            if (!wcscmp(tv, L"make")) {
+                invite_make();
+                if (OpenClipboard(NULL)) {
+                    HANDLE hc = GetClipboardData(CF_UNICODETEXT);
+                    if (hc) { log_info(L"test invite code: %s", (wchar_t *)GlobalLock(hc)); GlobalUnlock(hc); }
+                    CloseClipboard();
+                }
+                log_info(L"test invite: %s", g_tstatus);
+            }
+            MSG m;
+            DWORD t0 = GetTickCount();
+            while (GetTickCount() - t0 < 5000) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(30); }
+            return 0;
+        }
         if (GetEnvironmentVariableW(L"CH_TESTERS", tv, 600)) {
             publish_dialog();
             { wchar_t k[4] = L"0"; GetEnvironmentVariableW(L"CH_TKIND", k, 4); g_tkind = _wtoi(k); }
@@ -7230,11 +9058,13 @@ static int publisher_main(void) {
 #endif
     publish_dialog();
     if (!g_pdlg) return 1;
+    gw_start(); /* the Health bot shows as online while this window is open */
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    gw_stop();
     return 0;
 }
 #endif /* PUBLISHER_APP */
@@ -7257,7 +9087,7 @@ enum { H_NONE, H_CLOSE, H_TAB, H_STYLE, H_COLOR, H_PICK, H_SLIDER, H_TOGGLE, H_C
        H_PLOAD, H_PSAVE, H_THEME, H_THPICK, H_SPLASHPREV, H_CRIMINTRO, H_MUSIC, H_FPS, H_BOOST, H_PERFBTN, H_SIZE, H_ONLYRBX, H_NEWSX, H_RCODE, H_RCODEX, H_SEARCH, H_SEARCHRES, H_TOURNEXT, H_TOURSKIP, H_TOURBLOCK, H_NUDGE, H_LAYERSEL, H_SAFE, H_CB };
 enum { SL_SIZE, SL_THICK, SL_OPAC };
 enum { T_OUTLINE, T_HIDECUR, T_SPLASH, T_SHOW, T_OPENSTART, T_GLOW, T_CLICK, T_GPU, T_REPORTS, T_AUTOUPD, T_NOCAP, T_AUTOSTART, T_STATS, T_TBUILDS, T_AUTOCON, T_MENUHIDE };
-enum { B_SHOWKEYS, B_RBX, B_EXIT, B_REPORT, B_UPDATE, B_UNINSTALL, B_COPYCODE, B_PASTECODE, B_TESTOK, B_TESTBAD, B_DEBUG, B_EXPORT, B_IMPORT };
+enum { B_SHOWKEYS, B_RBX, B_EXIT, B_REPORT, B_UPDATE, B_UNINSTALL, B_COPYCODE, B_PASTECODE, B_TESTOK, B_TESTBAD, B_DEBUG, B_EXPORT, B_IMPORT, B_INVITE };
 
 typedef struct { RECT r; int kind, val; } Hit;
 static Hit g_hits[220];
@@ -8356,7 +10186,7 @@ static wchar_t *debug_info_text(void) {
 static int pc_only_key(const wchar_t *k) { /* things that belong to this PC, not to the player's setup */
     static const wchar_t *K[] = {L"report_id", L"was_tester", L"tester_ok", L"news_seen", L"news_dismissed", L"stats_day", L"stats_ver",
                                  L"skip_update", L"tour_done", L"nudge_v", L"retired_flags_cleaned", L"last_tab", L"music_path",
-                                 L"startup_ms", L"startup_avg"};
+                                 L"startup_ms", L"startup_avg", L"tester_invite"};
     for (int i = 0; i < (int)(sizeof(K) / sizeof(K[0])); i++) if (!_wcsicmp(k, K[i])) return 1;
     return 0;
 }
@@ -8544,6 +10374,11 @@ static void tab_updates(int cx0, int top, int cx1, int bottom) {
             draw_toggle(cx1 - dpx(18), y + dpx(32), g_autoupd, H_TOGGLE, T_AUTOUPD);
         }
     }
+    if (!g_is_tester && updates_set()) { /* join with an invite code */
+        y += dpx(72);
+        setting_row(cx0, y, cx1, dpx(200), L"Tester invite", L"Got a code from simplysoul? Join the Q/A testers", H_BUTTON, B_INVITE);
+        draw_button(cx1 - dpx(170), y + dpx(14), cx1 - dpx(4), y + dpx(50), L"Enter code...", H_BUTTON, B_INVITE, 0);
+    }
     if (g_is_tester) { /* Q/A tester tools */
         y += dpx(72);
         int sent = !wcscmp(g_tester_ok, VER_WSTR);
@@ -8557,6 +10392,13 @@ static void tab_updates(int cx0, int top, int cx1, int bottom) {
         draw_button(bx1 - dpx(256), y + dpx(14), bx1 - dpx(132), y + dpx(50), sent ? L"Sent \x2713" : L"Looks good", H_BUTTON, B_TESTOK, sent ? 0 : 1);
         draw_toggle(cx1 - dpx(18), y + dpx(32), g_tbuilds, H_TOGGLE, T_TBUILDS);
         q_text_ex(cx1 - dpx(78), y + dpx(48), cx1, y + dpx(62), L"TEST BUILDS", F_TINY, C_DIM, DT_CENTER, 0);
+        if (g_test_note[0] && g_tbuilds) { /* what simplysoul asked testers to try in this build */
+            static wchar_t ask[400];
+            _snwprintf(ask, 400, L"simplysoul asks you to test: %s", g_test_note);
+            ask[399] = 0;
+            q_text(cx0 + dpx(16), y + dpx(70), cx1 - dpx(8), y + dpx(92), ask, fitf(ask, cx1 - cx0 - dpx(24), F_SMALL, F_XS, F_XS), C_ACCLT, DT_LEFT);
+            y += dpx(28);
+        }
     }
     y += dpx(82);
     q_text_ex(cx0 + dpx(2), y, cx1, y + dpx(20), L"What's changed", F_SMALL, C_DIM, DT_LEFT, 0);
@@ -9407,6 +11249,8 @@ static void ui_click(HWND h, int x, int y) {
                 HANDLE th = CreateThread(NULL, 0, tester_ok_thread, NULL, 0, NULL);
                 if (th) { CloseHandle(th); ui_set_status(L"Sending..."); }
             }
+        } else if (v == B_INVITE) {
+            invite_dialog();
         } else if (v == B_TESTBAD) {
             report_dialog(NRCAT - 1);
         } else if (v == B_EXIT) { g_exit_why = L"Exit app button"; DestroyWindow(g_host); }
@@ -9883,7 +11727,7 @@ static void restart_self(int safe) {
     g_exit_why = safe ? L"restart in safe mode" : L"restart normally";
     DestroyWindow(g_host);
 }
-enum { ID_OPEN = 1000, ID_SHOWKEYS, ID_HIDE, ID_ABOUT, ID_EXIT, ID_REPORT, ID_PUBLISH, ID_UPDATE, ID_RBXTIPS, ID_TESTERID, ID_COPYCODE, ID_SAFE };
+enum { ID_OPEN = 1000, ID_SHOWKEYS, ID_HIDE, ID_ABOUT, ID_EXIT, ID_REPORT, ID_PUBLISH, ID_UPDATE, ID_RBXTIPS, ID_TESTERID, ID_COPYCODE, ID_SAFE, ID_INVITE };
 
 static void show_menu(void) {
     HMENU m = CreatePopupMenu();
@@ -9900,6 +11744,7 @@ static void show_menu(void) {
     if (g_rbx_last) AppendMenuW(m, MF_STRING, ID_RBXTIPS, L"Why did Roblox crash?");
     AppendMenuW(m, MF_STRING, ID_COPYCODE, L"Copy crosshair code");
     if (updates_set()) AppendMenuW(m, MF_STRING, ID_TESTERID, g_is_tester ? L"Copy my tester ID (you're a tester)" : L"Copy my tester ID");
+    if (updates_set() && !g_is_tester) AppendMenuW(m, MF_STRING, ID_INVITE, L"Enter a tester invite code...");
     if (g_upd_state == UPD_READY) { wsprintfW(buf, L"Restart to update to v%s", g_upd_ver); AppendMenuW(m, MF_STRING, ID_UPDATE, buf); }
     AppendMenuW(m, MF_STRING, ID_SAFE, g_safe ? L"Restart normally" : L"Restart in safe mode");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -9943,6 +11788,7 @@ static void show_menu(void) {
         g_nid.szInfo[0] = 0;
         return;
     }
+    case ID_INVITE: invite_dialog(); return;
     case ID_TESTERID: { /* the install id, for the developer's tester list */
         size_t n = (wcslen(g_report_id) + 1) * sizeof(wchar_t);
         HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, n);
@@ -11668,6 +13514,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
         }
         if (GetEnvironmentVariableW(L"CH_CLOSE_AFTER", tb, 8)) SetTimer(g_host, 0x7777, _wtoi(tb) * 1000, NULL);
         if (GetEnvironmentVariableW(L"CH_QUIT_AFTER", tb, 8)) { Sleep(_wtoi(tb) * 1000); DestroyWindow(g_host); }
+        {
+            wchar_t ic[40];
+            if (GetEnvironmentVariableW(L"CH_INVITE_CODE", ic, 40)) { invite_dialog(); if (g_ivedit) SetWindowTextW(g_ivedit, ic); iv_join(); }
+        }
         if (GetEnvironmentVariableW(L"CH_REPORT", tb, 8)) {
             report_dialog(_wtoi(tb));
             wchar_t txt[300];
