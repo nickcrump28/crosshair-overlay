@@ -1,5 +1,91 @@
 Crosshair Overlay v1.17.1 - by simplysoul
 
+NEW IN 1.26.0
+  Publisher
+  - Rollout: All at once / 50% / 25% / 10%. The publisher writes rollout.txt in the repo
+    ("v1.26.0 25 0") BEFORE creating the release. Players' apps pick a fixed place in line
+    (0-99, from their report id) and only take the version when their number is below the
+    percent; otherwise they stay on the newest version they're allowed. Testers ignore it.
+    It steps 10 -> 25 -> 50 -> everyone every 24 h while the publisher is open (checked every
+    5 minutes), unless the version got auto-paused. The card under the form has "Next step"
+    and "Everyone now". Auto-pause counts the first hour from when players could get it.
+  - When: Now / Later (date + time). Later: the release goes up on GitHub right away but
+    apps wait until that time (works even if your PC is off); the Discord post is saved and
+    sent when the time comes, if the publisher is open, or the next time you open it.
+    "Release now" on the card skips the wait.
+  App
+  - Line icons for every page (and next to each section), frosted top / bottom bars (the
+    theme art, blurred), accent glow + underline on the selected page and the Done button,
+    click ripples, toasts (bottom right, slide away after a few seconds), skeleton
+    placeholders while the update check or announcements are loading.
+
+NEW IN 1.25.0
+  - Recent (bottom left): the last 6 crosshairs you used (ini [recent_looks]). Changes within
+    20 s count as one step; going back to one is itself a step, so it can be undone too.
+  - Bell: notifications list (ini [notes], last 8): announcements, "update ready", "updated
+    to", "went back to". Opening it marks them read.
+  - Ctrl+K (or Ctrl+F, or just typing): searches settings, crosshair styles, themes (only the
+    ones this PC can use) and saved profiles. Styles, themes and profiles apply right away.
+  - Preview backgrounds: the 4 dots under the preview (ini preview_bg 0-3).
+  - Updates page: "Install updates" = Right away / Next start / Ask me (ini upd_when; Ask me
+    = auto_update 0). "Go back to vX" appears while the previous exe (.old) is still next to
+    the app; it uses the same rollback as a crashing update and skips the version it left.
+    A skipped version shows "Install it again".
+  - Hover help: cards with the setting name and, for Size, Thickness, Opacity, Outline, Glow,
+    Auto-contrast and Cover game crosshair, a small before / after.
+  - Page changes fade in; the pill, section and side-tab highlights glide.
+
+NEW IN 1.24.0 - new layout (launcher style)
+  - Top bar: your crosshair + menu, back / forward arrows (tab history), four pages
+    (Crosshair, Themes, Profiles, Settings), a bell for announcements, window buttons.
+    Each page lists its sections at the top of the content card (Crosshair: Shape, Color,
+    Size & Look, Effects; Settings: Keybinds, FPS Boost, General, Updates). Keys 1-0 and
+    Tab still jump between all ten sections.
+  - Right panel: Preview (live preview, Copy crosshair code, your 3 profiles like a friends
+    list, Done) or News (latest announcement + this version's release notes). A new
+    announcement switches the panel to News by itself.
+  - The circle at the top right is your crosshair: click it to hide / show it in game.
+  - Bottom bar: What's new, update status, version, Report a problem.
+  - 1.24.1: the update status opens its own Updates page (status card with Check now /
+    Restart to update, when it last checked, auto-install, tester invite / Q/A tester tools,
+    recent versions). Settings > Updates is now Settings > About (version, debug info,
+    full changelog, Remove everything).
+  - New theme 28 "Launcher" (plain dark, blue highlights): the default for new installs.
+    Existing players keep their theme. Every theme still works with the new layout.
+
+NEW IN 1.23.0 - more themes
+  - For everyone (theme numbers 23-27), all animated:
+      Daylight  light theme: blue sky, drifting clouds, a soft sun
+      Sunset    dusk sky going orange, sun sinking behind two layers of hills
+      Forest    three rows of pines, mist, blinking fireflies
+      Terminal  amber CRT: lines of "text" typing out, blinking cursor, scanlines
+      Candy     light pastel theme: falling sprinkles, rising bubbles
+  - Themes tab: on PCs that have tester or owner themes, an "All / Special" switch in the
+    heading; Special holds the tester and owner themes (it opens on Special when one of
+    those is in use). Everyone else sees no switch.
+  - "Owner" labels use a darker gold on the light themes so they stay readable.
+
+NEW IN 1.22.0
+  Tester-only themes
+  - Blueprint (drafting grid, sweeping scan line, a drafted crosshair), Glitch (scanlines,
+    red/cyan glitch bars, static) and Code Rain (falling green code). All animated.
+  - Only shown on the Themes tab when the PC is a Q/A tester (marked "Testers only"). If a
+    PC stops being a tester while using one, it switches to Aurora.
+
+  Owner-only crosshairs
+  - Crown, Bolt, Heart and Shuriken: shown (with a gold "Owner" label) only on the PC whose
+    tester ID is simplysoul's. The ID isn't in the source as-is: OWNER_HASH is the same slow
+    one-way hash testers.txt uses. On any other PC those shapes don't exist; a share code,
+    profile or backup that uses one falls back to Dot.
+  - Owner-only themes (1.22.1): Gold Rush (black & gold, a sliding light band, twinkling
+    glints), Throne (royal purple, a big crown whose jewels glow in turn, rising motes) and
+    Soul (deep blue, slow drifting lights and wisps). Shown with a gold "Owner" label on the
+    Themes tab, only on the owner's PC; anywhere else a saved owner theme becomes Aurora.
+    The Themes tab switches to 8 columns when there are more than 21 tiles.
+  - To move them to another PC: get its ID (tray > Copy my tester ID) and put its hash in
+    OWNER_HASH (python: "t1-" + hashlib.pbkdf2_hmac("sha256", id.lower().encode(),
+    b"CrosshairOverlay/testers/v1", 200000, 12).hex()).
+
 NEW IN 1.21.0
   Exact line in crash reports
   - The player exe carries a small table (lines.bin, ~46 KB) of which line of crosshair.c

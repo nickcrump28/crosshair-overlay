@@ -1,3 +1,37 @@
+v1.26  Smoother updates & a polished panel
+Updates can roll out in steps: some players get a new version first, then more every day
+Releases can be scheduled: a new version can go out at a set time
+New line icons everywhere, including next to each section name
+The top and bottom bars show your theme's art, softly blurred, with a glow on the selected page
+Buttons ripple when you click them
+Messages pop up as small cards at the bottom right and slide away on their own
+While something loads (updates, announcements) you see placeholders instead of "Checking..."
+
+v1.25  Recent, notifications & smoother panel
+Recent (bottom left) lists the last crosshairs you used: click one to go back to it
+The bell opens your notifications: announcements and updates, with when they happened
+Ctrl+K searches everything: settings, crosshairs, themes and saved profiles
+Preview backgrounds: sky, dark room, snow or desert, to check your crosshair on any map
+Updates: choose when they install (right away, next start or ask me) and go back a version if one has a problem
+Hovering a setting shows what it does, with a tiny before / after for looks like Outline and Glow
+Pages fade in and the highlights glide when you switch
+
+v1.24  New layout
+New layout: four pages along the top, with back and forward arrows
+The live preview moved to a panel on the right, along with your three profiles: click one to load it
+Announcements have their own News tab, with a dot on the bell for new ones
+Click your picture (top right) to hide or show the crosshair. Green means it's showing
+Bottom bar: what's new, update status and Report a problem, always one click away
+Updates has its own page (click the update status at the bottom): whether you're up to date, Check now, auto-install and recent versions
+New Launcher theme: plain dark with blue highlights (the default for new installs)
+
+v1.23  New themes
+Five new themes: Daylight (light, with clouds), Sunset, Forest, Terminal and Candy (light)
+Testers' themes now have their own page on the Themes tab
+
+v1.22  Tester themes
+Q/A testers get three themes of their own: Blueprint, Glitch and Code Rain
+
 v1.21  Safer updates
 If a new version turns out to be broken, your app goes back to the last good one by itself
 Crash reports point to the exact line of code, so crashes get fixed faster

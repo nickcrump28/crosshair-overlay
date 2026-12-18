@@ -1,1 +1,1 @@
-If a new version turns out to be broken, your app goes back to the last good one by itself. Crash reports now point to the exact line of code, and testers see what to test in each build.
+New line icons, frosted top and bottom bars with an accent glow, click ripples, pop-up message cards and loading placeholders. Behind the scenes: updates can now roll out in steps or at a set time.
