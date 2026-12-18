@@ -1,0 +1,1 @@
+# Releases still rolling out (the publisher writes this). version, percent of players, start time (unix, 0 = now)
