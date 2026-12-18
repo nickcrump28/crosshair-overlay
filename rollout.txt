@@ -1,2 +1,1 @@
 # Releases still rolling out (the publisher writes this). version, percent of players, start time (unix, 0 = now)
-v1.27.2 100 1797573600
