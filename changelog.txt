@@ -1,3 +1,69 @@
+v1.28.5  Locked to your PC
+Owner and tester access can be tied to a PC, so a copied ID doesn't work on another computer
+Each part of the panel (Crosshair, Themes, Profiles, Settings) reopens on the page you used last
+Esc closes help cards, menus and search first, then the panel
+Tab moves between buttons with a visible outline; Enter or Space presses it (Ctrl+Tab switches pages)
+Settings are kept safe: if the settings file is ever cut off (power loss mid-save), the last good copy comes back
+Bug reports and debug info include the panel's size, zoom and theme
+Checked the panel at 125%, 150% and 175% Windows display scaling
+
+v1.28.4  Resizing fix
+Dragging the panel's edges and corners now resizes it on Windows (the edges are a little easier to grab too)
+
+v1.28.3  Resize the panel
+Drag any edge or corner of the panel to make it bigger or smaller; it remembers the size
+Themes > Panel has Reset size to go back to normal, and the zoom buttons still work on top
+Moving between Crosshair, Themes, Profiles and Settings slides the page in from that side
+Match theme on the Color page sets your crosshair to your theme's color (or its second color)
+Themes > Panel > Crosshair tiles: keep them in the theme's colors, or show all of them in your color
+
+v1.28.2  Themes fit the new look
+Every theme's art now sits where you can see it in the new layout: Police's road, Galaxy's planet, Forest's pines and the rest
+Tiles and cards are frosted glass on every themed background, not just the moving ones
+Crosshair tiles use the theme's colors; the one you pick shows your crosshair color
+Theme previews on the Themes page show the new panel layout
+The Launcher theme has its own clean loading screen
+
+v1.28.1  Color tools
+Pick from screen: click any color on your screen, like a wall in your game, with a magnifier for exact pixels
+Click the color code to type one (like #FF0080) or paste it
+Right-click a saved color to name it; hover it to see its name, and the name shows when it's in use
+Tips have a Show me button that takes you there and points it out
+
+v1.28  A smarter, faster panel
+The Color page has a color wheel, plus your recent colors and up to 8 saved ones
+Sliders show their value while you drag, and arrow keys nudge them after you click one
+Search shows where it took you, like Crosshair > Size & Look > Thickness
+Each page remembers where you scrolled
+Small tips in the side panel show features you haven't tried yet
+Empty profile slots look empty, and you can click one to save your crosshair there
+The bottom bar shows if the crosshair is showing, your screen size and if Roblox is open
+Your settings are backed up every day (last 7 kept), and Settings > About can restore one
+The panel opens faster
+
+v1.27.2  Changelog fix
+Long lines in What's changed now wrap onto a second line instead of getting cut off
+
+v1.27.1  Polish
+Commands scroll through all 23, and your last 3 come first
+Setup lets you try your hotkeys, and shows key clashes right on the card
+Arrow keys on the Themes page preview each theme, Enter uses it
+Right-click the preview for a menu (Shift+right-click still cycles colors)
+What's this? explains the News tab too, and your accent color shows in more places
+Compact layout tightens the right side, and the panel uses less CPU when it's in the background
+If the panel ends up off-screen it comes back, and a crash right after changing a Panel setting resets just those
+
+v1.27  Easier to learn, nicer to use
+New players get a quick 3-step setup: pick a crosshair, a color and your hotkeys
+"What's this?" (the ? at the top, or F1) explains every part of the panel
+Ctrl+Shift+P opens commands: hide the crosshair, next color, check for updates and more
+Hold Shift over a crosshair to compare it with yours in the preview
+Over the preview: scroll for size, Shift+scroll for thickness, right-click for the next color
+A small "Saved" check shows when your changes are kept
+Themes > Panel: accent color for any theme, compact layout, reduce motion, panel size
+Hover a theme for a moment to try it on the whole panel
+The panel opens where you left it and snaps to screen edges
+
 v1.26  Smoother updates & a polished panel
 Updates can roll out in steps: some players get a new version first, then more every day
 Releases can be scheduled: a new version can go out at a set time

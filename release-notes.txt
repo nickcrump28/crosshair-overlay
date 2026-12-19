@@ -1,1 +1,1 @@
-New line icons, frosted top and bottom bars with an accent glow, click ripples, pop-up message cards and loading placeholders. Behind the scenes: updates can now roll out in steps or at a set time.
+Tester access is now tied to your PC, the panel remembers your last page in each section, Esc and Tab work better, and your settings are protected if the PC shuts off mid-save.

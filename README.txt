@@ -1,5 +1,123 @@
 Crosshair Overlay v1.17.1 - by simplysoul
 
+NEW IN 1.28.5
+  - PC lock: pc_code(id) = "p1-" + PBKDF2-SHA256(2000) of id + Windows MachineGuid (the GUID never leaves the PC).
+    testers.txt can hold:
+      owner-pc p1-...                      the owner's ID only works on these PCs (any PC until there's one)
+      pc1 t1-<tester> p1-<pc> [p1-...]     a tester locked to their PC(s); older apps don't read pc1 lines
+    App: owner = OWNER_HASH match AND (online: this PC in owner-pc lines, or no lines yet). The result is
+    cached DPAPI-encrypted in ini owner_pc ('L' allowed, 'U' no lock yet, 'X' not allowed); an older
+    id_cache counts until the first online check, so updating keeps the owner theme. Losing owner turns
+    off owner themes/crosshairs (WM_SAVE_LATER).
+    Unlocked testers send "Tester check-in" (tester hash + pc code, once a day) to the report channel.
+  - Publisher: Testers window "Lock owner to this PC" (adds the owner-pc line for this PC's app ID).
+    Check-ins lock testers (first PC wins) when Testers opens and every 5 minutes in the background.
+  - Last page per top section saved as ini section_pages.
+  - Esc order: help card / Show me / focus outline, then popups, search, slider/theme keys, then close.
+  - Keyboard focus: Tab / Shift+Tab move an outline over the panel's controls (row then left-to-right),
+    Enter / Space presses (a slider gets arrow-key focus). Ctrl+Tab switches pages.
+  - settings.ini.good: copied after every good save; at startup a settings.ini that exists but has
+    no [crosshair] section (empty / cut off) is replaced with it.
+  - Reports and debug info: "Panel" (size, zoom, compact, reduce motion, open) and theme.
+
+NEW IN 1.28.4
+  - Resizing fix: Windows doesn't run its size loop for a WS_POPUP without WS_THICKFRAME, so the
+    panel now does its own: WM_NCLBUTTONDOWN on an edge code starts it (SetCapture), WM_MOUSEMOVE
+    moves the dragged edges (min size, kept on the work area), WM_CAPTURECHANGED ends it and
+    saves ui_w / ui_h. Edges 8 px, corners 18 px; size cursors set in WM_SETCURSOR.
+
+NEW IN 1.28.3
+  - Free resize: WM_NCHITTEST returns edge/corner codes (6 px edges, 16 px corners), so Windows
+    runs the normal size loop. Min 900x710, max the monitor's work area (WM_GETMINMAXINFO,
+    WM_SIZING keeps it on screen). Size saved on WM_EXITSIZEMOVE as ui_w / ui_h in units before
+    zoom, so the 75-115% zoom still applies on top. On open, a size too big for the screen is
+    shrunk first. Themes > Panel > "Reset size" goes back to 950x726.
+  - Page slide: switching top pages (group change) slides the page 56 px in from the side you
+    moved toward over 280 ms, clipped to the content card. Within a page: the old rise + fade.
+  - Color page: "Match theme" chip -> menu: theme accent / theme's second color.
+  - Themes > Panel > Crosshair tiles: Theme colors (1.28.2 look) or My color (ini ui_tiles).
+
+NEW IN 1.28.2
+  - Theme art: ui_deco is drawn over the content side (0..content card + 40 px, faded into the
+    side column) instead of the whole window, so scenes placed at the right/bottom edges land
+    in the content card. The side column gets the theme's accent glows.
+  - Content card fill 0.56 (0.50 light themes; Launcher keeps 0.72). Solid cards on every
+    themed background are frosted (0.84 static, 0.80 animated).
+  - Style tiles: icons in the theme's ink (text tinted with accent), owner styles in gold;
+    the selected / hovered tile uses your crosshair color.
+  - theme_mini redrawn as the launcher layout (top bar, content card with tiles, side panel
+    with preview and Done, bottom bar), with the theme's art.
+  - Splash: DECO_PLAIN (Launcher) gets its own look instead of the grid + embers fallback.
+
+NEW IN 1.28.1
+  - Eyedropper (Color > Pick from screen): hides the panel, takes a still of the whole virtual
+    screen (BitBlt, no hooks), shows an 11x11 magnifier; click / Enter picks, Esc / right-click /
+    Alt+Tab cancels, arrow keys move 1 px (Shift: 10). The panel doesn't auto-close meanwhile.
+  - Color code field: click the hex code, type or Ctrl+V, Enter. 3-digit codes work (#f08).
+  - Saved colors: right-click for Use it / Name it / Remove name / Copy code / Remove.
+    Names live in [color_names] in settings.ini (RRGGBB=name).
+  - Tips: "Show me" opens the feature (search, commands, the right page) and outlines it
+    for ~3 seconds with a short instruction.
+
+NEW IN 1.28.0
+  - Startup: the owner/tester check (PBKDF2, 200k rounds) is cached DPAPI-encrypted in
+    settings.ini "id_cache", so it runs once per PC instead of every start (~500 ms -> ~300 ms).
+  - Color page: HSV wheel + SV square (drag), hex code, "More..." opens the Windows picker.
+    Recent colors (ini recent_colors) and up to 8 saved swatches (ini saved_colors).
+  - Sliders: value bubble while dragging; click one, then Left/Right nudge it (Esc lets go).
+  - Search: jumping to a setting shows a breadcrumb for 4 seconds. Pages keep their scroll.
+  - Smart tips: one tip at a time above Done, only for features not used yet ([tips] in the ini).
+  - Profiles: empty slots are dashed with "+"; click to save the current crosshair there.
+  - Bottom bar: Showing/Hidden, the monitor size and whether Roblox is open.
+  - Backups: settings folder\backups\settings-YYYY-MM-DD.ini, once a day, last 7 kept.
+    Settings > About > Restore... copies one back (current saved as settings-before-restore.ini)
+    and restarts.
+  - Publisher: a pill next to Health shows the newest release's crash-free streak
+    (crashes, days since release, PCs using it), refreshed every 5 minutes.
+
+NEW IN 1.27.2
+  - changelog.txt: a heading is "vX.Y" or "vX.Y.Z" followed by a space (so "v1.27.1:" inside
+    a line is no longer read as a heading). Patches can have their own heading now; "Installed"
+    goes on the exact version if it has one, otherwise on its vX.Y heading.
+  - What's changed: long lines wrap instead of being cut off with "...".
+
+NEW IN 1.27.1
+  - Command palette: up to 32 results with a scrollbar and "x of y" hint; wheel scrolls;
+    the last 3 commands run come first (ini cmd_recent).
+  - Setup step 3: press a picked key to see "Works!"; clashes / game-key warnings show on
+    that key's card (kb_capture sends them there while the setup is open).
+  - Panel position: only restored if the whole panel fits on that screen; WM_DISPLAYCHANGE
+    re-centers it if under 70% is visible.
+  - What's this? no longer forces Preview: with News open it explains News (and the
+    Preview / News tabs). Spot rects are cleared each frame so hidden parts aren't shown.
+  - Themes page: arrow keys move a focus ring and preview that theme instantly; Enter / Space
+    uses it; Esc cancels.
+  - Accent color also on the "Saved" check and the setup's done screen.
+  - Compact: side preview max 150 px, profile rows 42 px.
+  - Preview right-click: menu (next color, bigger, smaller, test, background, copy code,
+    show / hide). Shift+right-click = next color.
+  - Panel timer: nothing while minimized; 4 redraws a second max while in the background.
+  - Changing a Panel setting stores ini ui_trial (time); if the next start finds a crash
+    report within 15 minutes of it, accent / compact / motion / peek / panel size reset and
+    a notification says so.
+
+NEW IN 1.27.0
+  - First-time setup (replaces the old tour): crosshair, color, two hotkeys (show / hide,
+    open panel), done. Runs once (ini tour_done); Themes > Panel or the command palette can
+    run it again.
+  - What's this? (? in the top bar, F1): numbered parts; click one for an explanation card;
+    arrow keys / Next step through; Esc leaves.
+  - Command palette: Ctrl+Shift+P. Keybind actions, open pages, check updates, copy / paste
+    code, report, animations, compact, setup, exit. Shows each action's key if it has one.
+  - Compare: hold Shift over a crosshair tile; the side preview splits into "Now" / that one.
+  - Preview: wheel = size, Shift+wheel = thickness, right-click = next color (with a hint).
+  - "Saved" check in the bottom bar for a moment after any change.
+  - Themes > Panel (new section, tab 12): accent color (ini ui_accent 0-8, 0 = the theme's),
+    compact layout (ui_compact: page content drawn at 88%), reduce motion (ui_calm: no
+    glides / fades / ripples / shimmer, theme art frozen), preview themes on hover (ui_peek),
+    remember panel position (ui_pos_on, ui_x / ui_y; snaps within 18 px of screen edges;
+    "Center it now"), panel size.
+
 NEW IN 1.26.0
   Publisher
   - Rollout: All at once / 50% / 25% / 10%. The publisher writes rollout.txt in the repo

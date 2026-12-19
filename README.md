@@ -5,9 +5,9 @@ A crosshair overlay and FPS booster for Roblox, by simplysoul.
 **[Download the latest version](https://github.com/nickcrump28/crosshair-overlay/releases/latest/download/CrosshairOverlay.exe)**
 (Windows 10 / 11 — just run CrosshairOverlay.exe, it updates itself.)
 
-## What's new in v1.26.0
+## What's new in v1.28.5
 
-- New line icons, frosted top and bottom bars with an accent glow, click ripples, pop-up message cards and loading placeholders. Behind the scenes: updates can now roll out in steps or at a set time.
+- Tester access is now tied to your PC, the panel remembers your last page in each section, Esc and Tab work better, and your settings are protected if the PC shuts off mid-save.
 
 Every version's changes: [changelog.txt](changelog.txt) • All downloads: [Releases](https://github.com/nickcrump28/crosshair-overlay/releases)
 
