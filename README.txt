@@ -1,5 +1,34 @@
 Crosshair Overlay v1.17.1 - by simplysoul
 
+NEW IN 1.29.0
+  - Motion (S.motion, ini "motion"): 1 Breathe scales by 1 + 0.12 sin, 2 Spin rotates the sample point in
+    render() (g_rot). The overlay window grows by 1.42x for Spin. Uses the Effect speed setting.
+  - Gradient (S.grad / grad_color / grad_dir): render() blends the fill color per pixel into
+    COLORS[grad_color], left-to-right or center-out. Main layer only. "Gradient" is the 4th Color effect.
+  - Crosshair codes: an optional "-XY" tail (motion 2 bits, gradient 1, its color 5, direction 1, parity 1).
+    Older apps read the first 13 characters and ignore the tail. Profiles store the 4 new fields.
+  - Mini mode (window class CrosshairMini): WS_EX_NOACTIVATE + MA_NOACTIVATE so it never takes focus.
+    It and the panel take turns. Position in ini mini_x / mini_y. Open: top bar button, tray menu, command.
+  - Copied code offer: clip_check() on panel open / activate; once per code (ini clip_seen).
+  - Pins (ini pins, max 6, titles from the search list): right-click any setting row (hover-help rows).
+  - Feedback: News tab, sent with the report webhook, anonymous (no ID), once per version (ini feedback_ver).
+  - Testers: the "Please test" note (now labelled "What to test" in the publisher) shows as a card in News.
+  - Achievements: ini achievements (bits) + ach_styles / ach_styles2 / ach_themes / ach_days.
+  - Announcements: the publisher News window has "Post" (now / in 1 or 3 h / tonight / tomorrow) and
+    "Remove" (never / 1, 3, 7, 14 days). Scheduled ones wait in publisher.ini [news_sched] and go up on
+    a 1-minute timer. Expiry is an "# expires: <unix>" line: 1.29+ apps hide it then, and the publisher
+    also takes the file down ([news_live]) so older apps stop showing it too.
+
+NEW IN 1.28.7
+  - Preview: building heights are a share of the sky (42 / 72 / 32 %) instead of fixed pixels, and the
+    scenery is clipped to the preview box, so nothing pokes out at small panel sizes.
+
+NEW IN 1.28.6
+  - Live announcements: news.txt is read from GitHub's API every 15 s while the panel is open (60 s
+    closed) with If-None-Match, so unchanged answers are 304s that don't count against the 60/hour
+    limit. The raw file (cached by GitHub for up to 5 min) is only a fallback when the API fails, and
+    is ignored if the API answered in the last 6 min, so an old cached copy can't undo a new one.
+
 NEW IN 1.28.5
   - PC lock: pc_code(id) = "p1-" + PBKDF2-SHA256(2000) of id + Windows MachineGuid (the GUID never leaves the PC).
     testers.txt can hold:

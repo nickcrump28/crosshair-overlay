@@ -1,3 +1,20 @@
+v1.29  Motion, Mini mode and more
+New Motion effect: Breathe (gently grows and shrinks) or Spin, and it works with any color effect
+New Gradient color effect: blend your crosshair into a second color, across or from the center out
+Mini mode: a small window that stays on top with the preview, next / previous crosshair, on / off and your profiles, and it doesn't take focus from your game
+Copy a crosshair code (say from Discord) and the panel offers to use it when you open it
+Pin settings: right-click any setting's name to put a shortcut to it at the top of the Crosshair page
+Tell simplysoul what you think: a Good / Needs work button and an optional comment in the News tab
+Testers see a "What to test" card in the News tab for each test build
+Achievements: 10 badges to unlock in Settings > About
+Crosshair codes include Motion and Gradient now (older versions still accept them, without those)
+
+v1.28.7  Preview fix
+The tall building in the preview no longer pokes out over the top of the preview box; the buildings now fit any panel size
+
+v1.28.6  Live announcements fix
+Announcements now show up within about 15 seconds while the panel is open (about a minute when it's closed), and don't flicker back to an old one
+
 v1.28.5  Locked to your PC
 Owner and tester access can be tied to a PC, so a copied ID doesn't work on another computer
 Each part of the panel (Crosshair, Themes, Profiles, Settings) reopens on the page you used last

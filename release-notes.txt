@@ -1,1 +1,1 @@
-Tester access is now tied to your PC, the panel remembers your last page in each section, Esc and Tab work better, and your settings are protected if the PC shuts off mid-save.
+Spin and Breathe motion, gradient colors, a Mini mode that floats over your game, pinned settings, copied codes you can use in one click, feedback in the News tab, and achievements to unlock.
