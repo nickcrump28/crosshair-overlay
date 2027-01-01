@@ -145,6 +145,9 @@ static struct { const wchar_t *name; BYTE r, g, b; } COLORS[] = {
     {L"Mint", 120, 255, 190},   {L"Lavender", 190, 160, 255}, {L"Black", 0, 0, 0},
     {L"Custom", 255, 0, 128}};
 #define NCOLORS 19
+/* two-tone pairs: main color, second color */
+static const unsigned char TWOTONE[][2] = {{0, 5}, {2, 4}, {3, 17}, {1, 10}, {6, 7}, {8, 13}, {12, 14}, {9, 8}, {5, 17}, {11, 16}};
+#define NTWOTONE ((int)(sizeof(TWOTONE) / sizeof(TWOTONE[0])))
 #define CUSTOM_COLOR (NCOLORS - 1)
 
 static const int SIZES[] = {4, 6, 8, 10, 12, 16, 20, 26, 34, 44, 56};
@@ -164,10 +167,18 @@ typedef struct {
         glow, anim, anim_speed, click_fx, theme,
         l2_style, l2_color, l2_size, /* second layer drawn on top (l2_style -1 = none) */
         auto_contrast, menu_hide,   /* switch color when it blends in; hide in Roblox's menu / chat */
-        motion,                     /* 0 still, 1 breathe (grows and shrinks a little), 2 spin */
-        grad, grad_color, grad_dir; /* gradient: blend into a second color, across (0) or from the center out (1) */
+        motion,                     /* 0 still, 1 breathe (grows and shrinks a little), 2 spin, 3 spin the other way */
+        breathe,                    /* how much Breathe grows: 0 subtle, 1 normal, 2 bold */
+        grad, grad_color, grad_dir, /* gradient: blend into a second color, across (0) or from the center out (1) */
+        l2_anim, l2_grad, l2_grad_color, l2_grad_dir; /* layer 2's own: 0 / 1 rainbow / 3-9 color shift; two-tone (2) */
 } Settings;
 static Settings S = {2, 0, 3, 2, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 28, -1, 5, 1, 0, 1}; /* size/opacity are indexes; theme 28 = Launcher */
+static int fx_moving(void) { return S.anim || S.motion || (S.l2_style >= 0 && S.l2_anim); } /* something animates */
+static int g_cust_acc2 = -1;        /* second color, -1 = mixed from the accent */
+static int g_cust_pic;              /* a background picture is set (theme_picture.img in our folder) */
+static wchar_t g_cust_picname[80];  /* its file name, just to show */
+static int g_cust_blur = 2, g_cust_str = 6; /* blur 0-10, how strongly the picture shows 1-10 */
+static int g_season_on;             /* seasonal themes switch on by date */
 static COLORREF g_cust_accent, g_cust_bg; /* the Custom theme's two colors (defaults set in load_settings) */
 static int g_crim_intro; /* Criminal loading screen: 0 = climb the crew ranks, 1 = wanted level */
 static wchar_t g_music[MAX_PATH]; /* loading music: a song file on this PC (empty = off) */
@@ -184,7 +195,10 @@ static int g_gpu;    /* ask Windows to run Roblox on the high-performance GPU */
 static int g_autoupd = 1; /* install updates automatically */
 static int g_upd_when = 1; /* 0 = right away, 1 = next time the app starts, 2 = ask me (g_autoupd = g_upd_when != 2) */
 /* panel look (Themes > Panel) */
-static int g_accent;        /* 0 = the theme's own, else ACCENTS[g_accent] */
+static int g_accent;        /* 0 = the theme's own, 1-8 ACCENTS, 9 your own, 10 match the crosshair, 11+ color-changing */
+static COLORREF g_acc_rgb = RGB(38, 140, 255); /* "your own" accent */
+static int g_acc_speed = 1; /* color-changing accents: 0 slow, 1 medium, 2 fast */
+static int g_acc_per;       /* each theme remembers its own accent ([theme_accent] in the ini) */
 static int g_compact;       /* tighter content */
 static int g_calm;          /* reduce motion */
 static int g_peek_on = 1;   /* hovering a theme previews it */
@@ -218,6 +232,7 @@ static wchar_t g_ini[MAX_PATH];
 static int g_menu_open;
 static HWND g_keydlg; /* keybinds window, when open */
 static HWND g_mini;   /* Mini mode: the small floating window, when open */
+static wchar_t g_clip_code[28]; /* a crosshair code on the clipboard, offered in the side panel */
 enum { AC_FIRST, AC_COLLECT, AC_PAINT, AC_SAVE, AC_THEMES, AC_EYE, AC_SHARE, AC_REGULAR, AC_OWL, AC_CRITIC, NACH };
 static void ach_unlock(int k);
 static void card_refresh(void);
@@ -484,17 +499,22 @@ static void load_settings(void) {
     S.splash  = ini_get(L"loading_screen", S.splash) ? 1 : 0;
     S.open_start = ini_get(L"open_on_start", S.open_start) ? 1 : 0;
     S.glow = ini_get(L"glow", S.glow) ? 1 : 0;
-    S.anim = clampi(ini_get(L"effect", S.anim), 0, 2);
+    S.anim = clampi(ini_get(L"effect", S.anim), 0, 9); /* 3-9: Color shift */
     S.anim_speed = clampi(ini_get(L"effect_speed", S.anim_speed), 0, 2);
     S.click_fx = ini_get(L"click_reaction", S.click_fx) ? 1 : 0;
     S.l2_style = ini_get(L"layer2_style", S.l2_style);
     if (S.l2_style >= 0) S.l2_style = style_fix(S.l2_style);
     S.l2_color = clampi(ini_get(L"layer2_color", S.l2_color), 0, NCOLORS - 1);
+    S.l2_anim = clampi(ini_get(L"layer2_effect", 0), 0, 9); if (S.l2_anim == 2) S.l2_anim = 0;
+    S.l2_grad = ini_get(L"layer2_twotone", 0) ? 2 : 0;
+    S.l2_grad_color = clampi(ini_get(L"layer2_color2", 5), 0, NCOLORS - 1);
+    S.l2_grad_dir = ini_get(L"layer2_split", 0) ? 1 : 0;
     S.l2_size = clampi(ini_get(L"layer2_size", S.l2_size), 0, NSIZES - 1);
     S.auto_contrast = ini_get(L"auto_contrast", S.auto_contrast) ? 1 : 0;
     S.menu_hide = ini_get(L"hide_in_menus", S.menu_hide) ? 1 : 0;
-    S.motion = clampi(ini_get(L"motion", S.motion), 0, 2);
-    S.grad = ini_get(L"gradient", S.grad) ? 1 : 0;
+    S.motion = clampi(ini_get(L"motion", S.motion), 0, 3);
+    S.breathe = clampi(ini_get(L"breathe", 1), 0, 2);
+    S.grad = clampi(ini_get(L"gradient", S.grad), 0, 2); /* 1 smooth blend, 2 two-tone */
     S.grad_color = clampi(ini_get(L"gradient_color", 5), 0, NCOLORS - 1);
     S.grad_dir = ini_get(L"gradient_dir", 0) ? 1 : 0;
     load_profiles();
@@ -505,7 +525,7 @@ static void load_settings(void) {
         if (c >= 0) { COLORS[CUSTOM_COLOR].r = (BYTE)(c >> 16); COLORS[CUSTOM_COLOR].g = (BYTE)(c >> 8); COLORS[CUSTOM_COLOR].b = (BYTE)c; }
     }
     g_cover_last = clampi(ini_get(L"cover_last", g_cover_last), 1, NCOVER - 1);
-    S.theme = clampi(ini_get(L"theme", S.theme), 0, 28 /* highest theme number (NTHEMES - 1) */);
+    S.theme = clampi(ini_get(L"theme", S.theme), 0, 31 /* highest theme number (NTHEMES - 1) */);
     g_crim_intro = ini_get(L"criminal_intro", 0) ? 1 : 0;
     g_music_start = clampi(ini_get(L"music_start", 0), 0, 3600);
     if (g_ini[0]) GetPrivateProfileStringW(L"crosshair", L"music_path", L"", g_music, MAX_PATH, g_ini);
@@ -521,6 +541,14 @@ static void load_settings(void) {
         int a = ini_get(L"theme_accent", -1), b = ini_get(L"theme_bg", -1);
         g_cust_accent = a >= 0 ? (COLORREF)(a & 0xFFFFFF) : RGB(0, 200, 170);
         g_cust_bg = b >= 0 ? (COLORREF)(b & 0xFFFFFF) : RGB(14, 17, 23);
+        g_cust_acc2 = ini_get(L"theme_accent2", -1);
+        if (g_cust_acc2 != -1) g_cust_acc2 &= 0xFFFFFF;
+        g_cust_pic = ini_get(L"theme_pic", 0) ? 1 : 0;
+        g_cust_blur = clampi(ini_get(L"theme_blur", 2), 0, 10);
+        g_cust_str = clampi(ini_get(L"theme_strength", 6), 1, 10);
+        g_cust_picname[0] = 0;
+        if (g_ini[0]) GetPrivateProfileStringW(L"crosshair", L"theme_pic_name", L"", g_cust_picname, 80, g_ini);
+        g_season_on = ini_get(L"season_auto", 0) ? 1 : 0;
     }
     load_pc_state();
     if (S.theme >= 17 && S.theme <= 19 && !g_is_tester) S.theme = 12; /* tester themes (17-19) are for Q/A testers: others get Aurora */
@@ -549,7 +577,10 @@ static void load_pc_state(void) {
     g_reports = clampi(ini_get(L"bug_reports", g_reports), 0, 2);
     g_autoupd = ini_get(L"auto_update", g_autoupd) ? 1 : 0;
     g_upd_when = clampi(ini_get(L"upd_when", g_autoupd ? 1 : 2), 0, 2);
-    g_accent = clampi(ini_get(L"ui_accent", 0), 0, 8);
+    g_accent = clampi(ini_get(L"ui_accent", 0), 0, 15);
+    g_acc_rgb = (COLORREF)ini_get(L"ui_accent_rgb", (int)g_acc_rgb) & 0xFFFFFF;
+    g_acc_speed = clampi(ini_get(L"ui_accent_speed", 1), 0, 2);
+    g_acc_per = ini_get(L"ui_accent_per", 0) ? 1 : 0;
     g_compact = ini_get(L"ui_compact", 0) ? 1 : 0;
     g_calm = ini_get(L"ui_calm", 0) ? 1 : 0;
     g_peek_on = ini_get(L"ui_peek", 1) ? 1 : 0;
@@ -578,7 +609,8 @@ static void save_pc_state(void) {
     if (g_ini[0]) WritePrivateProfileStringW(L"crosshair", L"tester_ok", g_tester_ok, g_ini);
     ini_set(L"bug_reports", g_reports);
     ini_set(L"auto_update", g_autoupd); ini_set(L"upd_when", g_upd_when);
-    ini_set(L"ui_accent", g_accent); ini_set(L"ui_compact", g_compact); ini_set(L"ui_calm", g_calm); ini_set(L"ui_peek", g_peek_on); ini_set(L"ui_pos_on", g_pos_on);
+    ini_set(L"ui_accent", g_accent); ini_set(L"ui_accent_rgb", (int)g_acc_rgb); ini_set(L"ui_accent_speed", g_acc_speed); ini_set(L"ui_accent_per", g_acc_per);
+    ini_set(L"ui_compact", g_compact); ini_set(L"ui_calm", g_calm); ini_set(L"ui_peek", g_peek_on); ini_set(L"ui_pos_on", g_pos_on);
     ini_set(L"ui_tiles", g_tiles_mine); ini_set(L"ui_w", g_ui_lw); ini_set(L"ui_h", g_ui_lh);
     ini_set(L"news_seen", (int)g_news_seen);
     ini_set(L"news_dismissed", (int)g_news_dismissed);
@@ -610,8 +642,9 @@ static void save_settings_now(void) {
     ini_set(L"glow", S.glow); ini_set(L"effect", S.anim);
     ini_set(L"effect_speed", S.anim_speed); ini_set(L"click_reaction", S.click_fx);
     ini_set(L"layer2_style", S.l2_style); ini_set(L"layer2_color", S.l2_color); ini_set(L"layer2_size", S.l2_size);
+    ini_set(L"layer2_effect", S.l2_anim); ini_set(L"layer2_twotone", S.l2_grad ? 1 : 0); ini_set(L"layer2_color2", S.l2_grad_color); ini_set(L"layer2_split", S.l2_grad_dir);
     ini_set(L"auto_contrast", S.auto_contrast); ini_set(L"hide_in_menus", S.menu_hide);
-    ini_set(L"motion", S.motion); ini_set(L"gradient", S.grad); ini_set(L"gradient_color", S.grad_color); ini_set(L"gradient_dir", S.grad_dir);
+    ini_set(L"motion", S.motion); ini_set(L"breathe", S.breathe); ini_set(L"gradient", S.grad); ini_set(L"gradient_color", S.grad_color); ini_set(L"gradient_dir", S.grad_dir);
     ini_set(L"cover", S.cover); ini_set(L"cover_color", S.cover_color);
     ini_set(L"cover_last", g_cover_last);
     ini_set(L"custom_color", (COLORS[CUSTOM_COLOR].r << 16) | (COLORS[CUSTOM_COLOR].g << 8) | COLORS[CUSTOM_COLOR].b);
@@ -625,7 +658,8 @@ static void save_settings_now(void) {
     if (g_ini[0]) WritePrivateProfileStringW(L"crosshair", L"tester_ok", g_tester_ok, g_ini);
     ini_set(L"bug_reports", g_reports);
     ini_set(L"auto_update", g_autoupd); ini_set(L"upd_when", g_upd_when);
-    ini_set(L"ui_accent", g_accent); ini_set(L"ui_compact", g_compact); ini_set(L"ui_calm", g_calm); ini_set(L"ui_peek", g_peek_on); ini_set(L"ui_pos_on", g_pos_on);
+    ini_set(L"ui_accent", g_accent); ini_set(L"ui_accent_rgb", (int)g_acc_rgb); ini_set(L"ui_accent_speed", g_acc_speed); ini_set(L"ui_accent_per", g_acc_per);
+    ini_set(L"ui_compact", g_compact); ini_set(L"ui_calm", g_calm); ini_set(L"ui_peek", g_peek_on); ini_set(L"ui_pos_on", g_pos_on);
     ini_set(L"ui_tiles", g_tiles_mine); ini_set(L"ui_w", g_ui_lw); ini_set(L"ui_h", g_ui_lh);
     ini_set(L"panel_size", g_ui_size);
     ini_set(L"hide_from_recordings", g_nocap);
@@ -634,6 +668,8 @@ static void save_settings_now(void) {
     ini_set(L"news_dismissed", (int)g_news_dismissed);
     ini_set(L"theme_accent", (int)g_cust_accent);
     ini_set(L"theme_bg", (int)g_cust_bg);
+    ini_set(L"theme_accent2", g_cust_acc2); ini_set(L"theme_pic", g_cust_pic); ini_set(L"theme_blur", g_cust_blur); ini_set(L"theme_strength", g_cust_str);
+    ini_set(L"season_auto", g_season_on);
 }
 
 
@@ -1206,7 +1242,7 @@ static void panel_crash_check(void) {
     GetSystemTimeAsFileTime(&ft);
     long long now = (long long)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000ULL) - 11644473600LL;
     if (strncmp(b, "crash", 5) || now - t > 15 * 60) return; /* not a crash, or the change was a while before it */
-    g_accent = 0; g_compact = 0; g_calm = 0; g_peek_on = 1; g_ui_size = 1; g_tiles_mine = 0; g_ui_lw = 950; g_ui_lh = 726;
+    g_accent = 0; g_acc_per = 0; ini_set(L"ui_accent_per", 0); g_compact = 0; g_calm = 0; g_peek_on = 1; g_ui_size = 1; g_tiles_mine = 0; g_ui_lw = 950; g_ui_lh = 726;
     ini_set(L"ui_accent", 0); ini_set(L"ui_compact", 0); ini_set(L"ui_calm", 0); ini_set(L"ui_peek", 1); ini_set(L"panel_size", 1);
         ini_set(L"ui_tiles", 0); ini_set(L"ui_w", 950); ini_set(L"ui_h", 726);
     ini_set(L"ui_trial", 0);
@@ -2855,18 +2891,23 @@ out:
 }
 #endif /* PUBLISHER_APP */
 
-/* ---------------- profiles: 3 saved setups ---------------- */
+/* ---------------- profiles: up to 10 saved setups, each with a name and a picture if you like ---------------- */
 typedef struct {
     int saved, style, color, size, thick, outline, opacity, cover, cover_color, glow, anim, anim_speed, click_fx, custom,
         l2style1, l2color, l2size, /* layer 2 (l2style1 = style + 1, 0 = no layer) */
-        motion, grad, grad_color, grad_dir;
+        motion, grad, grad_color, grad_dir, breathe1, /* breathe1 = breathe amount + 1 (0: older profile, normal) */
+        l2anim, l2grad, l2gcol, l2gdir;               /* layer 2's color effect and two-tone */
 } Profile;
-#define NPROF 3
-#define NPFIELD 21
+#define NPROF 10
+#define NPFIELD 26
+#define NPFIELD_OLD 22 /* recent looks saved by 1.29.1-1.29.4 */
 static Profile g_prof[NPROF];
+static wchar_t g_prof_name[NPROF][28]; /* empty = "Profile N" */
+static unsigned g_prof_pic[NPROF];     /* picture id (pic_<id>.bmp in our folder), 0 = show the crosshair */
 static const wchar_t *PROF_FIELDS[NPFIELD] = {L"saved", L"style", L"color", L"size", L"thick", L"outline", L"opacity",
                                              L"cover", L"covercol", L"glow", L"effect", L"speed", L"click", L"custom",
-                                             L"l2style", L"l2color", L"l2size", L"motion", L"gradient", L"gradcol", L"graddir"};
+                                             L"l2style", L"l2color", L"l2size", L"motion", L"gradient", L"gradcol", L"graddir", L"breathe",
+                                             L"l2effect", L"l2twotone", L"l2color2", L"l2split"};
 static void load_profiles(void) {
     wchar_t k[40];
     for (int p = 0; p < NPROF; p++) {
@@ -2875,15 +2916,22 @@ static void load_profiles(void) {
             wsprintfW(k, L"p%d_%s", p + 1, PROF_FIELDS[f]);
             v[f] = ini_get(k, 0);
         }
+        wsprintfW(k, L"p%d_name", p + 1);
+        g_prof_name[p][0] = 0;
+        if (g_ini[0]) GetPrivateProfileStringW(L"crosshair", k, L"", g_prof_name[p], 25, g_ini);
+        wsprintfW(k, L"p%d_pic", p + 1);
+        g_prof_pic[p] = (unsigned)ini_get(k, 0);
         Profile *q = &g_prof[p];
         q->style = style_fix(q->style); q->color = clampi(q->color, 0, NCOLORS - 1);
         q->size = clampi(q->size, 0, NSIZES - 1); q->thick = clampi(q->thick, 1, 6);
         q->opacity = clampi(q->opacity, 0, NOPAC - 1); q->cover = clampi(q->cover, 0, NCOVER - 1);
-        q->cover_color = clampi(q->cover_color, 0, NCOVERCOL - 1); q->anim = clampi(q->anim, 0, 2);
+        q->cover_color = clampi(q->cover_color, 0, NCOVERCOL - 1); q->anim = clampi(q->anim, 0, 9);
         q->anim_speed = clampi(q->anim_speed, 0, 2);
         q->l2style1 = q->l2style1 > 0 ? style_fix(q->l2style1 - 1) + 1 : 0;
         q->l2color = clampi(q->l2color, 0, NCOLORS - 1); q->l2size = clampi(q->l2size, 0, NSIZES - 1);
-        q->motion = clampi(q->motion, 0, 2); q->grad = q->grad ? 1 : 0; q->grad_color = clampi(q->grad_color, 0, NCOLORS - 1); q->grad_dir = q->grad_dir ? 1 : 0;
+        q->l2anim = clampi(q->l2anim, 0, 9); if (q->l2anim == 2) q->l2anim = 0; q->l2grad = q->l2grad ? 2 : 0;
+        q->l2gcol = clampi(q->l2gcol, 0, NCOLORS - 1); q->l2gdir = q->l2gdir ? 1 : 0;
+        q->motion = clampi(q->motion, 0, 3); q->breathe1 = clampi(q->breathe1, 0, 3); q->grad = clampi(q->grad, 0, 2); q->grad_color = clampi(q->grad_color, 0, NCOLORS - 1); q->grad_dir = q->grad_dir ? 1 : 0;
     }
 }
 static void prof_capture(Profile *q) {
@@ -2893,14 +2941,16 @@ static void prof_capture(Profile *q) {
     q->glow = S.glow; q->anim = S.anim; q->anim_speed = S.anim_speed; q->click_fx = S.click_fx;
     q->custom = (COLORS[CUSTOM_COLOR].r << 16) | (COLORS[CUSTOM_COLOR].g << 8) | COLORS[CUSTOM_COLOR].b;
     q->l2style1 = S.l2_style + 1; q->l2color = S.l2_color; q->l2size = S.l2_size;
-    q->motion = S.motion; q->grad = S.grad; q->grad_color = S.grad_color; q->grad_dir = S.grad_dir;
+    q->motion = S.motion; q->grad = S.grad; q->grad_color = S.grad_color; q->grad_dir = S.grad_dir; q->breathe1 = S.breathe + 1;
+    q->l2anim = S.l2_anim; q->l2grad = S.l2_grad; q->l2gcol = S.l2_grad_color; q->l2gdir = S.l2_grad_dir;
 }
 static void prof_apply(const Profile *q) {
-    S.motion = q->motion; S.grad = q->grad; S.grad_color = q->grad_color; S.grad_dir = q->grad_dir;
+    S.motion = q->motion; S.grad = q->grad; S.grad_color = q->grad_color; S.grad_dir = q->grad_dir; S.breathe = q->breathe1 ? q->breathe1 - 1 : 1;
     S.style = q->style; S.color = q->color; S.size = q->size; S.thick = q->thick; S.outline = q->outline;
     S.opacity = q->opacity; S.cover = q->cover; S.cover_color = q->cover_color; S.glow = q->glow;
     S.anim = q->anim; S.anim_speed = q->anim_speed; S.click_fx = q->click_fx;
     S.l2_style = q->l2style1 - 1; S.l2_color = q->l2color; S.l2_size = q->l2size;
+    S.l2_anim = q->l2anim; S.l2_grad = q->l2grad; S.l2_grad_color = q->l2gcol; S.l2_grad_dir = q->l2gdir;
     if (S.cover) g_cover_last = S.cover;
     if (q->color == CUSTOM_COLOR) {
         COLORS[CUSTOM_COLOR].r = (BYTE)(q->custom >> 16); COLORS[CUSTOM_COLOR].g = (BYTE)(q->custom >> 8);
@@ -2944,15 +2994,16 @@ static void look_load(void) {
         GetPrivateProfileStringW(L"recent_looks", k, L"", v, 300, g_ini);
         if (!v[0]) break;
         int *f = (int *)&g_look[g_nlook];
+        memset(&g_look[g_nlook], 0, sizeof(Profile));
         wchar_t *e = v;
         g_look_t[g_nlook] = _wcstoi64(e, &e, 10);
         int n = 0;
         while (*e == L',' && n < NPFIELD) { e++; f[n++] = (int)wcstol(e, &e, 10); }
-        if (n != NPFIELD) break;
+        if (n != NPFIELD && n != NPFIELD_OLD) break;
         Profile *q = &g_look[g_nlook];
         q->style = style_fix(q->style); q->color = clampi(q->color, 0, NCOLORS - 1); q->size = clampi(q->size, 0, NSIZES - 1);
         q->thick = clampi(q->thick, 1, 6); q->opacity = clampi(q->opacity, 0, NOPAC - 1); q->cover = clampi(q->cover, 0, NCOVER - 1);
-        q->cover_color = clampi(q->cover_color, 0, NCOVERCOL - 1); q->anim = clampi(q->anim, 0, 2); q->anim_speed = clampi(q->anim_speed, 0, 2);
+        q->cover_color = clampi(q->cover_color, 0, NCOVERCOL - 1); q->anim = clampi(q->anim, 0, 9); q->anim_speed = clampi(q->anim_speed, 0, 2);
         q->l2style1 = q->l2style1 > 0 ? style_fix(q->l2style1 - 1) + 1 : 0;
         q->l2color = clampi(q->l2color, 0, NCOLORS - 1); q->l2size = clampi(q->l2size, 0, NSIZES - 1);
         g_nlook++;
@@ -3053,21 +3104,82 @@ static void note_add(int kind, const wchar_t *text) {
 }
 static int notes_unread(void) { note_load(); return g_nnote && g_note[0].t > g_note_seen; }
 
+static void prof_label(int p, wchar_t *out) { /* its name, or "Profile N" (out: 32) */
+    p = clampi(p, 0, NPROF - 1);
+    if (g_prof_name[p][0]) lstrcpynW(out, g_prof_name[p], 28);
+    else wsprintfW(out, L"Profile %d", p + 1);
+}
+static void prof_write(int p) { /* this slot into the settings file */
+    wchar_t k[40], v[16];
+    int *f = (int *)&g_prof[p];
+    if (!g_ini[0] || g_no_save) return;
+    for (int i = 0; i < NPFIELD; i++) {
+        wsprintfW(k, L"p%d_%s", p + 1, PROF_FIELDS[i]);
+        if (g_prof[p].saved) ini_set(k, f[i]);
+        else WritePrivateProfileStringW(L"crosshair", k, NULL, g_ini);
+    }
+    wsprintfW(k, L"p%d_name", p + 1);
+    WritePrivateProfileStringW(L"crosshair", k, g_prof_name[p][0] ? g_prof_name[p] : NULL, g_ini);
+    wsprintfW(k, L"p%d_pic", p + 1);
+    wsprintfW(v, L"%u", g_prof_pic[p]);
+    WritePrivateProfileStringW(L"crosshair", k, g_prof_pic[p] ? v : NULL, g_ini);
+}
+static void prof_freeze_names(void) { /* before slots move: "Profile 2" keeps being called that */
+    for (int p = 0; p < NPROF; p++) if (g_prof[p].saved && !g_prof_name[p][0]) wsprintfW(g_prof_name[p], L"Profile %d", p + 1);
+}
+static void prof_move(int from, int to) { /* take one out and put it in at `to`; the ones between shift over */
+    if (from == to || from < 0 || to < 0 || from >= NPROF || to >= NPROF) return;
+    prof_freeze_names();
+    Profile q = g_prof[from];
+    wchar_t nm[28];
+    unsigned pic = g_prof_pic[from];
+    wcscpy(nm, g_prof_name[from]);
+    for (int i = from; i < to && i + 1 < NPROF; i++) { g_prof[i] = g_prof[i + 1]; wcscpy(g_prof_name[i], g_prof_name[i + 1]); g_prof_pic[i] = g_prof_pic[i + 1]; }
+    for (int i = from; i > to && i > 0; i--) { g_prof[i] = g_prof[i - 1]; wcscpy(g_prof_name[i], g_prof_name[i - 1]); g_prof_pic[i] = g_prof_pic[i - 1]; }
+    g_prof[to] = q;
+    wcscpy(g_prof_name[to], nm);
+    g_prof_pic[to] = pic;
+    for (int i = 0; i < NPROF; i++) {
+        wchar_t def[28];
+        wsprintfW(def, L"Profile %d", i + 1);
+        if (!wcscmp(g_prof_name[i], def)) g_prof_name[i][0] = 0; /* back to the plain name when it's in its own slot */
+        prof_write(i);
+    }
+}
+/* the slots a short list shows: every saved one, then an empty one to save into (at least 3 rows) */
+static int prof_list(int *out) {
+    int n = 0, sv;
+    for (int p = 0; p < NPROF; p++) if (g_prof[p].saved) out[n++] = p;
+    sv = n;
+    for (int p = 0; p < NPROF && (n < 3 || n < sv + 1); p++) if (!g_prof[p].saved) out[n++] = p;
+    return n;
+}
 static void save_profile(int p) {
     Profile *q = &g_prof[p];
     wchar_t k[40];
+    if (!q->saved) { /* a new one: don't reuse a "Profile N" that moved somewhere else */
+        g_prof_name[p][0] = 0;
+        for (int n = p + 1; n <= 2 * NPROF; n++) {
+            wchar_t def[28], l[32];
+            int used = 0;
+            wsprintfW(def, L"Profile %d", n);
+            for (int i = 0; i < NPROF; i++) if (i != p && g_prof[i].saved) { prof_label(i, l); if (!wcscmp(l, def)) used = 1; }
+            if (used) continue;
+            if (n != p + 1) wcscpy(g_prof_name[p], def);
+            break;
+        }
+    }
     q->saved = 1; q->style = S.style; q->color = S.color; q->size = S.size; q->thick = S.thick;
     q->outline = S.outline; q->opacity = S.opacity; q->cover = S.cover; q->cover_color = S.cover_color;
     q->glow = S.glow; q->anim = S.anim; q->anim_speed = S.anim_speed; q->click_fx = S.click_fx;
     q->custom = (COLORS[CUSTOM_COLOR].r << 16) | (COLORS[CUSTOM_COLOR].g << 8) | COLORS[CUSTOM_COLOR].b;
     q->l2style1 = S.l2_style + 1; q->l2color = S.l2_color; q->l2size = S.l2_size;
-    q->motion = S.motion; q->grad = S.grad; q->grad_color = S.grad_color; q->grad_dir = S.grad_dir;
+    q->motion = S.motion; q->grad = S.grad; q->grad_color = S.grad_color; q->grad_dir = S.grad_dir; q->breathe1 = S.breathe + 1;
+    q->l2anim = S.l2_anim; q->l2grad = S.l2_grad; q->l2gcol = S.l2_grad_color; q->l2gdir = S.l2_grad_dir;
     ach_unlock(AC_SAVE);
     int *v = (int *)q;
-    for (int f = 0; f < NPFIELD; f++) {
-        wsprintfW(k, L"p%d_%s", p + 1, PROF_FIELDS[f]);
-        ini_set(k, v[f]);
-    }
+    (void)v; (void)k;
+    prof_write(p);
 }
 static int load_profile(int p) {
     Profile *q = &g_prof[p];
@@ -3081,7 +3193,8 @@ static int profile_in_use(int p) {
            q->outline == S.outline && q->opacity == S.opacity && q->cover == S.cover && q->glow == S.glow &&
            q->anim == S.anim && q->click_fx == S.click_fx && q->l2style1 == S.l2_style + 1 && q->motion == S.motion &&
            q->grad == S.grad && (!S.grad || (q->grad_color == S.grad_color && q->grad_dir == S.grad_dir)) &&
-           (S.l2_style < 0 || (q->l2color == S.l2_color && q->l2size == S.l2_size));
+           (S.l2_style < 0 || (q->l2color == S.l2_color && q->l2size == S.l2_size && q->l2anim == S.l2_anim && q->l2grad == S.l2_grad &&
+                               (!S.l2_grad || (q->l2gcol == S.l2_grad_color && q->l2gdir == S.l2_grad_dir))));
 }
 
 /* ---------------- system cursor hiding ---------------- */
@@ -4793,12 +4906,25 @@ static void render(uint32_t *buf, int w, int hgt, int style, int color, float L,
     for (int i = 0; i < NP; i++) has_faint |= P[i].faint;
     float rc = g_rot ? cosf(g_rot) : 1.0f, rs = g_rot ? sinf(g_rot) : 0.0f, ext = L + thick + 1.0f;
     BYTE r0 = r, g0 = g, b0 = b;
+    float rmin = 0.0f, rspan = ext; /* inside / outside: from the shape's innermost to its outermost part */
+    int gdir = g_grad_dir;
+    if (g_grad_on && gdir) {
+        float mn = 1e9f, mx = 0.0f;
+        for (int y = 0; y < hgt; y += 2)
+            for (int x = 0; x < w; x += 2) {
+                float qx = x - cx + off, qy = y - cy + off;
+                if (sdist(qx, qy, h) < 0.5f) { float rr = sqrtf(qx * qx + qy * qy); if (rr < mn) mn = rr; if (rr > mx) mx = rr; }
+            }
+        if (mx > mn) { rmin = mn; rspan = mx - mn; }
+        if (rspan < 3.0f || rspan < mx * 0.3f) gdir = 0; /* a thin ring or a tiny dot: no room inside, so split it left / right */
+    }
     for (int y = 0; y < hgt; y++) {
         for (int x = 0; x < w; x++) {
             float qx = x - cx + off, qy = y - cy + off;
             if (g_rot) { float tx = qx * rc + qy * rs; qy = -qx * rs + qy * rc; qx = tx; } /* Spin: turn the sample point */
             if (g_grad_on) { /* gradient: this pixel's color between the two */
-                float t = g_grad_dir ? sqrtf(qx * qx + qy * qy) / ext : 0.5f + qx / (2.0f * ext);
+                float t = gdir ? (sqrtf(qx * qx + qy * qy) - rmin) / rspan : 0.5f + qx / (2.0f * ext);
+                if (g_grad_on == 2) t = gdir ? (t - 0.45f) * rspan + 0.5f : t * 2.0f * ext - ext + 0.5f; /* two-tone: a clean split */
                 t = t < 0 ? 0 : t > 1 ? 1 : t;
                 r = (BYTE)(r0 + (g_grad_r - r0) * t); g = (BYTE)(g0 + (g_grad_g - g0) * t); b = (BYTE)(b0 + (g_grad_b - b0) * t);
             }
@@ -4847,11 +4973,52 @@ static void hsv_rgb(float h, BYTE *r, BYTE *g, BYTE *b) {
     }
     *r = (BYTE)(R * 255); *g = (BYTE)(G * 255); *b = (BYTE)(B * 255);
 }
+/* Color shift: palettes a crosshair drifts through (index 0 = your color and its second color) */
+#define NSHIFT 7
+static const wchar_t *SHIFT_NAMES[NSHIFT] = {L"Custom fade", L"Sunset", L"Ocean", L"Aurora", L"Fire", L"Candy", L"Neon"};
+static const COLORREF XSHIFT[NSHIFT][4] = {
+    {0},
+    {RGB(255, 140, 0), RGB(255, 50, 130), RGB(170, 60, 255)},
+    {RGB(40, 120, 255), RGB(0, 230, 255), RGB(0, 220, 160)},
+    {RGB(60, 255, 120), RGB(0, 230, 255), RGB(170, 90, 255)},
+    {RGB(255, 40, 0), RGB(255, 140, 0), RGB(255, 220, 0)},
+    {RGB(255, 100, 200), RGB(110, 200, 255), RGB(140, 255, 200), RGB(255, 255, 255)},
+    {RGB(255, 0, 255), RGB(0, 255, 255), RGB(170, 255, 0)}};
+static const int XSHIFT_N[NSHIFT] = {2, 3, 3, 3, 3, 4, 3};
+static const int XSHIFT_N[NSHIFT];
+static void shift_desc(int k, int l2, wchar_t *out) { /* "Sunset: 3 colors", "Custom fade: your color and ..." */
+    if (k < 0) wcscpy(out, L"Rainbow: every color");
+    else if (k == 0) wcscpy(out, l2 ? L"Custom fade: both layers' colors" : L"Custom fade: 2 colors you pick");
+    else wsprintfW(out, L"%s: %d colors", SHIFT_NAMES[k], XSHIFT_N[k]);
+}
+static int g_xs_a = -1, g_xs_b = -1; /* "custom fade" for layer 2: its color and the main color */
+static COLORREF xshift_stop(int pal, int i) {
+    if (pal == 0) {
+        int c = i ? (g_xs_b >= 0 ? g_xs_b : S.grad_color) : (g_xs_a >= 0 ? g_xs_a : S.color);
+        return RGB(COLORS[c].r, COLORS[c].g, COLORS[c].b);
+    }
+    return XSHIFT[pal][i];
+}
+static COLORREF xshift_at(int pal, float pos) { /* pos counts whole trips round the palette */
+    int n = XSHIFT_N[pal];
+    float x = (pos - floorf(pos)) * n, f;
+    int a = (int)x % n;
+    f = x - floorf(x);
+    f = f * f * (3 - 2 * f);
+    COLORREF c0 = xshift_stop(pal, a), c1 = xshift_stop(pal, (a + 1) % n);
+    return RGB(GetRValue(c0) + (int)((GetRValue(c1) - GetRValue(c0)) * f), GetGValue(c0) + (int)((GetGValue(c1) - GetGValue(c0)) * f),
+               GetBValue(c0) + (int)((GetBValue(c1) - GetBValue(c0)) * f));
+}
 /* Color to draw with right now (-1 = rainbow color) and an opacity multiplier for pulse. */
 static int fx_color(float *opac_mul) {
     float t = (GetTickCount() % 3600000u) / 1000.0f, sp = ANIM_SPEEDS[S.anim_speed];
     *opac_mul = 1.0f;
     if (S.anim == 1) { hsv_rgb(t * 0.15f * sp, &g_dyn_r, &g_dyn_g, &g_dyn_b); return -1; }
+    if (S.anim >= 3) { /* Color shift */
+        COLORREF c = xshift_at(S.anim - 3, t * 0.12f * sp);
+        g_dyn_r = GetRValue(c); g_dyn_g = GetGValue(c); g_dyn_b = GetBValue(c);
+        return -1;
+    }
     if (S.anim == 2) *opac_mul = 0.45f + 0.55f * (0.5f + 0.5f * sinf(t * 3.0f * sp));
     if (S.auto_contrast && g_ac_alt) { /* it would blend into what's behind it: white or black instead */
         BYTE v = g_ac_alt == 1 ? 255 : 16;
@@ -4860,21 +5027,22 @@ static int fx_color(float *opac_mul) {
     }
     return S.color;
 }
+static const float BREATHE_AMP[3] = {0.06f, 0.12f, 0.22f};
 static float fx_scale(void) {
     float k = g_kick, sc = 1.0f + 0.4f * k * k * (3.0f - 2.0f * k);
-    if (S.motion == 1) { /* Breathe: a slow, small grow and shrink */
+    if (S.motion == 1) { /* Breathe: a slow grow and shrink */
         float t = (GetTickCount() % 3600000u) / 1000.0f;
-        sc *= 1.0f + 0.12f * sinf(t * 2.2f * ANIM_SPEEDS[S.anim_speed]);
+        sc *= 1.0f + BREATHE_AMP[S.breathe] * sinf(t * 2.2f * ANIM_SPEEDS[S.anim_speed]);
     }
     return sc;
 }
-static float fx_rot(void) { /* Spin: one turn every ~5 s at medium speed */
-    if (S.motion != 2) return 0.0f;
-    float t = (GetTickCount() % 3600000u) / 1000.0f;
-    return fmodf(t * 1.25f * ANIM_SPEEDS[S.anim_speed], 6.2831853f);
+static float fx_rot(void) { /* Spin: one turn every ~5 s at medium speed; motion 3 turns the other way */
+    if (S.motion < 2) return 0.0f;
+    float t = (GetTickCount() % 3600000u) / 1000.0f, a = fmodf(t * 1.25f * ANIM_SPEEDS[S.anim_speed], 6.2831853f);
+    return S.motion == 3 ? -a : a;
 }
 static void fx_grad_set(int on) { /* the gradient's second color for the next render() */
-    g_grad_on = on && S.grad;
+    g_grad_on = on ? S.grad : 0;
     if (g_grad_on) { g_grad_r = COLORS[S.grad_color].r; g_grad_g = COLORS[S.grad_color].g; g_grad_b = COLORS[S.grad_color].b; g_grad_dir = S.grad_dir; }
 }
 static void kick_update(void) {
@@ -4901,8 +5069,8 @@ static int needed_size(void) {
     float k = S.click_fx ? 1.4f : 1.0f, t = (float)S.thick;
     float ext = shape_extent(S.style, (float)SIZES[S.size] * k, t);
     if (S.l2_style >= 0) ext = fmaxf(ext, shape_extent(S.l2_style, (float)SIZES[S.l2_size] * k, t));
-    if (S.motion == 2) ext *= 1.42f; /* spinning: room for the corners */
-    else if (S.motion == 1) ext *= 1.13f; /* breathing: room for the biggest size */
+    if (S.motion >= 2) ext *= 1.42f; /* spinning: room for the corners */
+    else if (S.motion == 1) ext *= 1.01f + BREATHE_AMP[S.breathe]; /* breathing: room for the biggest size */
     int half = (int)ceilf(ext + t * 0.5f + 1.5f + 3.0f);
     if (S.glow) half += (int)ceilf(4.0f * (2.5f + t * 0.6f));
     if (S.cover && COVER_RADII[S.cover] + 3 > half) half = COVER_RADII[S.cover] + 3;
@@ -4912,13 +5080,35 @@ static int needed_size(void) {
     return w;
 }
 
+/* Layer 2's color for the next render(): its own effect (rainbow / color shift) and two-tone.
+   Returns the color index to pass (-1 = g_dyn_*); call l2_fx_end() after drawing. */
+static BYTE g_l2_keep[3];
+static int l2_fx_begin(void) {
+    g_l2_keep[0] = g_dyn_r; g_l2_keep[1] = g_dyn_g; g_l2_keep[2] = g_dyn_b;
+    int col = S.l2_color;
+    float t = (GetTickCount() % 3600000u) / 1000.0f, sp = ANIM_SPEEDS[S.anim_speed];
+    if (S.l2_anim == 1) { hsv_rgb(t * 0.15f * sp, &g_dyn_r, &g_dyn_g, &g_dyn_b); col = -1; } /* in step with layer 1 */
+    else if (S.l2_anim >= 3) {
+        g_xs_a = S.l2_color; g_xs_b = S.color;
+        COLORREF c = xshift_at(S.l2_anim - 3, t * 0.12f * sp);
+        g_xs_a = g_xs_b = -1;
+        g_dyn_r = GetRValue(c); g_dyn_g = GetGValue(c); g_dyn_b = GetBValue(c);
+        col = -1;
+    }
+    if (S.l2_grad && !S.l2_anim) { g_grad_on = 2; g_grad_r = COLORS[S.l2_grad_color].r; g_grad_g = COLORS[S.l2_grad_color].g; g_grad_b = COLORS[S.l2_grad_color].b; g_grad_dir = S.l2_grad_dir; }
+    else g_grad_on = 0;
+    return col;
+}
+static void l2_fx_end(void) { g_grad_on = 0; g_dyn_r = g_l2_keep[0]; g_dyn_g = g_l2_keep[1]; g_dyn_b = g_l2_keep[2]; }
 /* Draw the second layer on top of what's in buf (premultiplied "over"). */
 static void layer2_over(uint32_t *buf, int W, float om) {
     static uint32_t *tmp;
     static int cap;
     if (W * W > cap) { free(tmp); tmp = (uint32_t *)malloc(sizeof(uint32_t) * W * W); cap = tmp ? W * W : 0; }
     if (!tmp) return;
-    render(tmp, W, W, S.l2_style, S.l2_color, (float)SIZES[S.l2_size] * fx_scale(), S.thick, S.outline, OPACITIES[S.opacity] / 100.0f * om, 1);
+    int l2c = l2_fx_begin();
+    render(tmp, W, W, S.l2_style, l2c, (float)SIZES[S.l2_size] * fx_scale(), S.thick, S.outline, OPACITIES[S.opacity] / 100.0f * om, 1);
+    l2_fx_end();
     for (int i = 0; i < W * W; i++) {
         uint32_t t = tmp[i], A = t >> 24;
         if (!A) continue;
@@ -5041,7 +5231,8 @@ static void anim_tick(void) { /* runs 30-60 times a second, only while an effect
 }
 static void fx_timer_sync(void) {
     if (!g_host) return;
-    if (S.anim || S.motion || S.click_fx) SetTimer(g_host, 2, S.click_fx || S.motion == 2 ? 16 : 33, NULL);
+    /* effects redraw the overlay: 30 fps (click reaction needs 60), and not at all while it's hidden */
+    if ((fx_moving() || S.click_fx) && !S.hidden) SetTimer(g_host, 2, S.click_fx ? 16 : 33, NULL);
     else KillTimer(g_host, 2);
 }
 
@@ -5063,18 +5254,24 @@ static void xh_code(wchar_t *out) { /* out: at least 24 chars */
     PUT(S.style, 6); PUT(S.color, 5);
     PUT(COLORS[CUSTOM_COLOR].r, 8); PUT(COLORS[CUSTOM_COLOR].g, 8); PUT(COLORS[CUSTOM_COLOR].b, 8);
     PUT(S.size, 4); PUT(S.thick, 3); PUT(S.outline, 1); PUT(S.opacity, 3);
-    PUT(S.glow, 1); PUT(S.anim, 2); PUT(S.anim_speed, 2); PUT(S.click_fx, 1);
+    PUT(S.glow, 1); PUT(S.anim >= 3 ? 1 : S.anim, 2); PUT(S.anim_speed, 2); PUT(S.click_fx, 1);
 #undef PUT
     v |= (unsigned long long)code_check(v) << 56;
     char d[14];
     for (int i = 12; i >= 0; i--) { d[i] = B32[v & 31]; v >>= 5; }
     wsprintfW(out, L"CO-%c%c%c%c-%c%c%c%c-%c%c%c%c%c", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12]);
-    if (S.motion || S.grad) { /* motion 2 + gradient 1 + its color 5 + direction 1 + parity 1 */
-        unsigned x = (S.motion & 3) | ((S.grad & 1) << 2) | ((S.grad_color & 31) << 3) | ((S.grad_dir & 1) << 8), par = 0;
+    if (S.motion || S.grad || S.anim >= 3) { /* motion 2 + gradient 1 + its color 5 + direction 1 + parity 1 */
+        unsigned x = (S.motion & 3) | ((S.grad ? 1 : 0) << 2) | ((S.grad_color & 31) << 3) | ((S.grad_dir & 1) << 8), par = 0;
         for (int i = 0; i < 9; i++) par ^= (x >> i) & 1;
         x |= par << 9;
         wchar_t tail[8];
         wsprintfW(tail, L"-%c%c", B32[(x >> 5) & 31], B32[x & 31]);
+        if (S.grad == 2 || S.anim >= 3) { /* 3rd character: bit 0 two-tone, bits 1-3 color shift palette + 1, bit 4 parity */
+            int z = (S.grad == 2 ? 1 : 0) | (S.anim >= 3 ? (S.anim - 2) << 1 : 0), zp = 0;
+            for (int i = 0; i < 4; i++) zp ^= (z >> i) & 1;
+            tail[3] = (wchar_t)B32[z | (zp << 4)];
+            tail[4] = 0;
+        }
         wcscat(out, tail);
     }
 }
@@ -5121,8 +5318,21 @@ static int xh_code_decode(const wchar_t *in, XhCode *o) {
             }
             int par = 0;
             for (int i = 0; i < 10; i++) par ^= (x >> i) & 1;
-            if (k != 2 || par || (x & 3) > 2 || ((x >> 3) & 31) >= NCOLORS) return 0;
+            if (k != 2 || par || ((x >> 3) & 31) >= NCOLORS) return 0;
             o->motion = x & 3; o->grad = (x >> 2) & 1; o->gcol = (x >> 3) & 31; o->gdir = (x >> 8) & 1;
+            { /* 1.29.2+: a third character, bit 0 = two-tone, bit 4 = parity */
+                wchar_t c = towupper(*p);
+                if (c == L'O') c = L'0';
+                if (c == L'I' || c == L'L') c = L'1';
+                const char *f = c < 128 && c ? strchr(B32, (char)c) : NULL;
+                if (f) {
+                    int z = (int)(f - B32), zp = 0;
+                    for (int i = 0; i < 5; i++) zp ^= (z >> i) & 1;
+                    if (zp) return 0;
+                    if ((z & 1) && o->grad) o->grad = 2;
+                    if (((z >> 1) & 7) && o->anim == 1) o->anim = 2 + ((z >> 1) & 7); /* Color shift */
+                }
+            }
         }
     }
     return 1;
@@ -5137,6 +5347,7 @@ static int xh_code_apply(const wchar_t *in) {
     S.size = c.size; S.thick = c.thick; S.outline = c.outline; S.opacity = c.opac;
     S.glow = c.glow; S.anim = c.anim; S.anim_speed = c.speed; S.click_fx = c.click;
     S.motion = c.motion; S.grad = c.grad; if (c.grad) { S.grad_color = c.gcol; S.grad_dir = c.gdir; }
+    if (c.anim == 3) S.grad_color = c.gcol; /* "custom fade" fades into it */
     return 1;
 }
 /* "Recent codes": the last 10 codes pasted, newest first (ini recent_codes, ";"-separated). */
@@ -5261,6 +5472,7 @@ static void apply(void) {
 
 static void set_hidden(int h) {
     S.hidden = h;
+    fx_timer_sync();
     if (!g_keydlg) ShowWindow(g_overlay, h || g_focus_hidden || g_scene_hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
     sync_cursor();
     update_tray();
@@ -5402,7 +5614,7 @@ static void scene_tick(void) {
             else if (alt && cr > 2.2f) alt = 0;
             else if (alt && ((alt == 1 && bl > 0.45f) || (alt == 2 && bl < 0.15f))) alt = bl > 0.3f ? 2 : 1;
         }
-    } else if (!S.auto_contrast || S.anim == 1) alt = 0;
+    } else if (!S.auto_contrast || S.anim == 1 || S.anim >= 3) alt = 0;
     scene_post(hide, alt);
 }
 /* its own thread: checks 30 times a second while one of the two options is on, otherwise just waits */
@@ -5421,7 +5633,7 @@ static void scene_timer_sync(void) { /* the scene thread picks up option changes
 
 /* ---------------- keybinds ---------------- */
 enum { A_NEXT, A_PREV, A_CNEXT, A_CPREV, A_SMALL, A_BIG, A_HIDE, A_MODE, A_CURSOR, A_QUIT,
-       A_SHOWKEYS, A_SETTINGS, A_COVER, A_PROF1, A_PROF2, A_PROF3, A_STYLE0 };
+       A_SHOWKEYS, A_SETTINGS, A_COVER, A_PROF1, A_PROF2, A_PROF3, A_MINI, A_STYLE0 };
 #define NACT (A_STYLE0 + NSTYLES)
 
 typedef struct { UINT mods, vk; } Bind;
@@ -5431,19 +5643,19 @@ static int g_bind_fail[NACT];
 /* Default: only Insert (reopen the settings panel). Everything else is done in the panel. */
 static const Bind DEFAULT_BINDS[A_STYLE0] = {
     {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0},
-    {0, VK_INSERT}, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    {0, VK_INSERT}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
 /* Optional classic layout, applied with the "Use F-key layout" button */
 static const Bind FKEY_BINDS[A_STYLE0] = {
     {0, VK_F6}, {MOD_SHIFT, VK_F6}, {0, VK_F7}, {MOD_SHIFT, VK_F7}, {MOD_CONTROL, VK_F6},
-    {MOD_CONTROL, VK_F7}, {0, VK_F8}, {0, VK_F9}, {0, VK_F10}, {MOD_CONTROL | MOD_SHIFT, VK_F8}, {MOD_CONTROL, VK_F1}, {MOD_CONTROL, VK_F2}, {MOD_CONTROL, VK_F3}, {0, 0}, {0, 0}, {0, 0}};
+    {MOD_CONTROL, VK_F7}, {0, VK_F8}, {0, VK_F9}, {0, VK_F10}, {MOD_CONTROL | MOD_SHIFT, VK_F8}, {MOD_CONTROL, VK_F1}, {MOD_CONTROL, VK_F2}, {MOD_CONTROL, VK_F3}, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
 static const wchar_t *ACTION_NAMES[A_STYLE0] = {
     L"Next crosshair", L"Previous crosshair", L"Next color", L"Previous color", L"Smaller",
     L"Bigger", L"Show / hide crosshair", L"Follow mouse / center", L"Hide / show mouse cursor",
     L"Exit the app", L"Show keybinds on screen", L"Open settings menu", L"Cover game crosshair on/off",
-    L"Load profile 1", L"Load profile 2", L"Load profile 3"};
+    L"Load profile 1", L"Load profile 2", L"Load profile 3", L"Mini mode on / off"};
 static const wchar_t *ACTION_KEYS[A_STYLE0] = {
     L"next", L"prev", L"color_next", L"color_prev", L"smaller", L"bigger", L"hide",
-    L"center", L"cursor", L"exit", L"show_keys", L"settings", L"cover", L"profile1", L"profile2", L"profile3"};
+    L"center", L"cursor", L"exit", L"show_keys", L"settings", L"cover", L"profile1", L"profile2", L"profile3", L"mini"};
 
 static void action_name(int a, wchar_t *out) {
     if (a < A_STYLE0) wcscpy(out, ACTION_NAMES[a]);
@@ -5673,7 +5885,7 @@ enum { DECO_GRID, DECO_PATROL, DECO_CRIMINAL, DECO_TACTICAL, DECO_ARCADE, DECO_S
        DECO_AURORA, DECO_EMBER, DECO_GALAXY, DECO_OCEAN, DECO_SAKURA, DECO_BLUEPRINT, DECO_GLITCH, DECO_RAIN,
        DECO_GOLD, DECO_THRONE, DECO_SOUL,
        DECO_CLOUDS, DECO_DUSK, DECO_FOREST, DECO_TERMINAL, DECO_CANDY,
-       DECO_PLAIN };
+       DECO_PLAIN, DECO_WINTER, DECO_HALLOWEEN, DECO_SUMMER, DECO_PHOTO };
 static int deco_animated(int d);
 typedef struct {
     const wchar_t *name, *tag;
@@ -5689,6 +5901,7 @@ enum { TH_PATROL, TH_CRIMINAL, TH_REDOPS, TH_TACTICAL, TH_ARCADE, TH_VAPOR, TH_C
        TH_GOLD, TH_THRONE, TH_SOUL,      /* owner only (v1.22.1) */
        TH_DAYLIGHT, TH_SUNSET, TH_FOREST, TH_TERMINAL, TH_CANDY, /* everyone (v1.23) */
        TH_LAUNCHER,                      /* everyone (v1.24): plain dark, the default for new installs */
+       TH_WINTER, TH_HALLOWEEN, TH_SUMMER, /* everyone (v1.30): seasonal, can switch on by date */
        NTHEMES };
 #define TH_TESTER0 TH_BLUEPRINT
 static int theme_tester_only(int t) { return t >= TH_TESTER0 && t <= TH_RAIN; }
@@ -5697,6 +5910,7 @@ static int theme_special(int t) { return theme_tester_only(t) || theme_owner_onl
 static const int THEME_ORDER[NTHEMES] = {TH_LAUNCHER, TH_AURORA, TH_GALAXY, TH_EMBER, TH_OCEAN, TH_SAKURA, TH_DRIVE, TH_PATROL,
                                          TH_CRIMINAL, TH_OPS, TH_INTEL, TH_RAID, TH_REDOPS, TH_TACTICAL, TH_ARCADE,
                                          TH_VAPOR, TH_CYBER, TH_DAYLIGHT, TH_SUNSET, TH_FOREST, TH_TERMINAL, TH_CANDY,
+                                         TH_WINTER, TH_HALLOWEEN, TH_SUMMER,
                                          TH_GOLD, TH_THRONE, TH_SOUL, TH_BLUEPRINT, TH_GLITCH, TH_RAIN,
                                          TH_CUSTOM}; /* order on the Themes tab */
 static const Theme THEMES[NTHEMES - 1] = {
@@ -5818,6 +6032,19 @@ static const Theme THEMES[NTHEMES - 1] = {
      RGB(16, 16, 20), RGB(26, 26, 30), RGB(20, 20, 24), RGB(32, 32, 37), RGB(44, 44, 50), RGB(46, 46, 52),
      RGB(60, 60, 66), RGB(246, 246, 248), RGB(166, 166, 174), RGB(108, 108, 116), RGB(38, 187, 255),
      RGB(245, 166, 35), RGB(0, 22, 34), 1.0f, DECO_PLAIN, 0, L"Segoe UI", L"Segoe UI"},
+    /* v1.30: seasonal (theme numbers 29-31) */
+    {L"Winter", L"Snowfall, pines & a warm cabin",
+     RGB(11, 20, 34), RGB(20, 36, 58), RGB(9, 17, 29), RGB(18, 32, 52), RGB(28, 48, 76), RGB(44, 70, 104),
+     RGB(50, 78, 114), RGB(236, 246, 255), RGB(156, 182, 210), RGB(100, 126, 156), RGB(120, 200, 255),
+     RGB(255, 190, 110), RGB(6, 22, 38), 1.0f, DECO_WINTER, 0, L"Segoe UI", L"Segoe UI"},
+    {L"Halloween", L"Pumpkins, bats & a full moon",
+     RGB(15, 10, 20), RGB(32, 18, 42), RGB(12, 8, 16), RGB(28, 18, 36), RGB(46, 28, 56), RGB(74, 44, 84),
+     RGB(80, 50, 92), RGB(255, 242, 230), RGB(196, 168, 190), RGB(134, 110, 134), RGB(255, 128, 24),
+     RGB(160, 96, 240), RGB(30, 12, 0), 0.7f, DECO_HALLOWEEN, 0, L"Segoe UI", L"Georgia"},
+    {L"Summer", L"Light: beach, palms & waves",
+     RGB(226, 242, 248), RGB(246, 252, 255), RGB(220, 236, 242), RGB(252, 254, 255), RGB(232, 246, 252), RGB(190, 216, 228),
+     RGB(184, 210, 222), RGB(18, 42, 56), RGB(78, 108, 124), RGB(126, 152, 166), RGB(0, 132, 176),
+     RGB(255, 112, 84), RGB(255, 255, 255), 1.3f, DECO_SUMMER, 0, L"Segoe UI", L"Segoe UI"},
 };
 static Theme g_th;
 static COLORREF g_side_mid, g_acc_hi, g_acc_lt;
@@ -5867,8 +6094,8 @@ static void theme_build_custom(Theme *t) {
     COLORREF bg = g_cust_bg, a = g_cust_accent;
     int light = luma(bg) > 150;
     COLORREF ink = light ? RGB(0, 0, 0) : RGB(255, 255, 255);
-    t->name = L"Custom";
-    t->tag = L"Your own accent & background";
+    t->name = L"My theme";
+    t->tag = L"Your own picture & colors";
     t->bg = bg;
     t->side_top = lerpc(bg, ink, 0.05f);
     t->side_bot = lerpc(bg, light ? RGB(255, 255, 255) : RGB(0, 0, 0), 0.3f);
@@ -5880,10 +6107,10 @@ static void theme_build_custom(Theme *t) {
     t->muted = lerpc(t->text, bg, 0.38f);
     t->dim = lerpc(t->text, bg, 0.58f);
     t->accent = a;
-    t->accent2 = lerpc(a, t->text, 0.4f);
+    t->accent2 = g_cust_acc2 >= 0 ? (COLORREF)g_cust_acc2 : lerpc(a, t->text, 0.4f);
     t->on_accent = luma(a) > 165 ? RGB(12, 12, 14) : RGB(255, 255, 255);
     t->radius = 1.0f;
-    t->deco = DECO_GRID;
+    t->deco = g_cust_pic ? DECO_PHOTO : DECO_GRID;
     t->segbar = 0;
     t->font = L"Segoe UI";
     t->title_font = L"Segoe UI";
@@ -5898,18 +6125,73 @@ static void card_fonts_reset(void);
 static void make_fonts(void);
 static const COLORREF ACCENTS[9] = {0, RGB(38, 140, 255), RGB(30, 190, 220), RGB(52, 199, 89), RGB(150, 100, 255),
                                     RGB(255, 80, 160), RGB(235, 64, 64), RGB(255, 140, 40), RGB(240, 190, 40)};
-static const wchar_t *ACCENT_NAMES[9] = {L"Theme", L"Blue", L"Cyan", L"Green", L"Purple", L"Pink", L"Red", L"Orange", L"Gold"};
+enum { ACC_CUSTOM = 9, ACC_MATCH = 10, ACC_SHIFT0 = 11, ACC_N = 16 };
+static const wchar_t *ACCENT_NAMES[ACC_N] = {L"Theme", L"Blue", L"Cyan", L"Green", L"Purple", L"Pink", L"Red", L"Orange", L"Gold",
+                                             L"Your own color", L"Match my crosshair", L"Rainbow", L"Sunset", L"Ocean", L"Aurora", L"Fire"};
+/* color-changing accents: the colors each one drifts through */
+static const COLORREF SHIFT_STOPS[5][8] = {
+    {RGB(255, 70, 70), RGB(255, 150, 40), RGB(240, 210, 40), RGB(60, 210, 90), RGB(30, 200, 220), RGB(50, 120, 255), RGB(150, 90, 255), RGB(255, 80, 180)},
+    {RGB(255, 140, 40), RGB(255, 80, 120), RGB(170, 90, 255)},
+    {RGB(38, 140, 255), RGB(30, 200, 220), RGB(40, 210, 160)},
+    {RGB(52, 199, 89), RGB(30, 200, 220), RGB(150, 100, 255)},
+    {RGB(235, 64, 64), RGB(255, 140, 40), RGB(240, 190, 40)}};
+static const int SHIFT_N[5] = {8, 3, 3, 3, 3};
+static COLORREF g_th_acc0, g_th_onacc0; /* the theme's own accent, before yours goes on */
+static int acc_for(int theme) { /* which accent this theme wears */
+    if (g_acc_per && g_ini[0]) {
+        wchar_t k[12];
+        wsprintfW(k, L"t%d", theme);
+        int v = (int)GetPrivateProfileIntW(L"theme_accent", k, -1, g_ini);
+        if (v >= 0 && v < ACC_N) return v;
+    }
+    return g_accent;
+}
+static COLORREF shift_color(int i, DWORD t) { /* where a color-changing accent is right now */
+    static const int PERIOD[3] = {36000, 18000, 8000};
+    int n = SHIFT_N[i];
+    float x = g_calm ? 0.0f : (float)(t % (DWORD)PERIOD[g_acc_speed]) / PERIOD[g_acc_speed] * n;
+    int a = (int)x % n;
+    float f = x - floorf(x);
+    f = f * f * (3 - 2 * f);
+    return lerpc(SHIFT_STOPS[i][a], SHIFT_STOPS[i][(a + 1) % n], f);
+}
+static COLORREF accent_color(int k) {
+    if (k >= 1 && k <= 8) return ACCENTS[k];
+    if (k == ACC_CUSTOM) return g_acc_rgb;
+    if (k == ACC_MATCH) { /* the crosshair's color, kept readable */
+        COLORREF c = RGB(COLORS[S.color].r, COLORS[S.color].g, COLORS[S.color].b);
+        int l = luma(c);
+        if (l < 80) c = lerpc(c, RGB(255, 255, 255), (80 - l) / 160.0f + 0.15f);
+        else if (l > 230) c = lerpc(c, RGB(0, 0, 0), 0.18f);
+        return c;
+    }
+    if (k >= ACC_SHIFT0 && k < ACC_N) return shift_color(k - ACC_SHIFT0, GetTickCount());
+    return g_th_acc0;
+}
+static void accent_apply(int k) { /* put accent k on the current theme (0: its own) */
+    if (k <= 0 || k >= ACC_N) { g_th.accent = g_th_acc0; g_th.on_accent = g_th_onacc0; }
+    else {
+        COLORREF a = accent_color(k);
+        if (k >= ACC_SHIFT0) { /* color-changing: never so bright that white text and toggle knobs need to flip to black */
+            int l = luma(a);
+            if (l > 140) a = lerpc(a, RGB(0, 0, 0), (l - 140) / (float)l);
+            g_th.accent = a;
+            g_th.on_accent = RGB(255, 255, 255);
+        } else {
+            g_th.accent = a;
+            g_th.on_accent = luma(a) > 150 ? RGB(18, 18, 22) : RGB(255, 255, 255);
+        }
+    }
+    g_acc_hi = lerpc(g_th.accent, theme_is_light() ? RGB(0, 0, 0) : RGB(255, 255, 255), 0.14f);
+    g_acc_lt = lerpc(g_th.accent, g_th.text, 0.3f);
+}
 static void theme_set(int idx) {
     const wchar_t *old_face = g_font_face;
     theme_get(idx, &g_th);
-    if (g_accent > 0 && g_accent < 9) { /* your accent color over the theme's */
-        COLORREF a = ACCENTS[g_accent];
-        g_th.accent = a;
-        g_th.on_accent = (GetRValue(a) * 299 + GetGValue(a) * 587 + GetBValue(a) * 114) / 1000 > 150 ? RGB(18, 18, 22) : RGB(255, 255, 255);
-    }
+    g_th_acc0 = g_th.accent;
+    g_th_onacc0 = g_th.on_accent;
+    accent_apply(acc_for(idx));
     g_side_mid = lerpc(g_th.side_top, g_th.side_bot, 0.25f);
-    g_acc_hi = lerpc(g_th.accent, theme_is_light() ? RGB(0, 0, 0) : RGB(255, 255, 255), 0.14f);
-    g_acc_lt = lerpc(g_th.accent, g_th.text, 0.3f);
     g_font_face = g_th.font;
     if (F_TITLE && (!old_face || wcscmp(old_face, g_font_face))) make_fonts(); /* a new typeface: rebuild the fonts */
     card_fonts_reset();
@@ -6345,7 +6627,8 @@ static float ui_anim_t(void) { return g_calm && g_keydlg ? 12.0f : (GetTickCount
 static int deco_animated(int d) {
     return d == DECO_DRIVE || d == DECO_AURORA || d == DECO_EMBER || d == DECO_GALAXY || d == DECO_OCEAN || d == DECO_SAKURA ||
            d == DECO_BLUEPRINT || d == DECO_GLITCH || d == DECO_RAIN || d == DECO_GOLD || d == DECO_THRONE || d == DECO_SOUL ||
-           d == DECO_CLOUDS || d == DECO_DUSK || d == DECO_FOREST || d == DECO_TERMINAL || d == DECO_CANDY;
+           d == DECO_CLOUDS || d == DECO_DUSK || d == DECO_FOREST || d == DECO_TERMINAL || d == DECO_CANDY ||
+           d == DECO_WINTER || d == DECO_HALLOWEEN || d == DECO_SUMMER;
 }
 
 static void art_stars(int x0, int y0, int x1, int y1, int n, float t, float a, uint32_t seed) {
@@ -6751,6 +7034,543 @@ static void art_sakura(int x0, int y0, int x1, int y1, float t) {
     for (int y = y1 - H / 4; y < y1; y++) hspan(y, (float)x0, (float)x1, C_ACC2, 0.07f * (y - (y1 - H / 4)) / (H / 4.0f)); /* mist */
 }
 
+/* ---- pictures you pick (profile pictures, My theme's background): Windows' own GDI+ decodes them ---- */
+static void data_file(const wchar_t *name, wchar_t *out) { /* a file in our %APPDATA% folder (out: MAX_PATH) */
+    wcscpy(out, g_ini);
+    wchar_t *sl = wcsrchr(out, L'\\');
+    if (!g_ini[0] || !sl || sl - out + lstrlenW(name) + 2 >= MAX_PATH) { out[0] = 0; return; }
+    wcscpy(sl + 1, name);
+}
+/* Decodes an image file (jpg, png, bmp, gif). cover = 1: fills exactly tw x th, cropping what sticks out;
+   0: fits inside tw x th, keeping its shape (never bigger than it is). Sideways phone photos are turned the
+   right way up. Returns malloc'd 0x00RRGGBB pixels, or NULL. */
+static int jpg_turn(const BYTE *d, DWORD n) { /* the camera's "which way is up" tag (Exif 0x0112), 1-8; 1 = already upright */
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
+    for (DWORD i = 2; i + 4 <= n && d[i] == 0xFF;) {
+        DWORD len = ((DWORD)d[i + 2] << 8) | d[i + 3];
+        if (d[i + 1] == 0xDA || len < 2 || i + 2 + len > n) break;
+        if (d[i + 1] == 0xE1 && len >= 22 && !memcmp(d + i + 4, "Exif\0\0", 6)) {
+            const BYTE *t = d + i + 10;
+            DWORD tn = len - 8;
+            int le = t[0] == 'I';
+#define X16(o) ((DWORD)(le ? t[o] | (t[(o) + 1] << 8) : (t[o] << 8) | t[(o) + 1]))
+#define X32(o) (le ? X16(o) | (X16((o) + 2) << 16) : (X16(o) << 16) | X16((o) + 2))
+            DWORD ifd = X32(4);
+            if (ifd > tn - 2 || tn < 10) return 1;
+            DWORD cnt = X16(ifd);
+            for (DWORD k = 0; k < cnt && ifd + 2 + k * 12 + 12 <= tn; k++) {
+                DWORD e = ifd + 2 + k * 12;
+                if (X16(e) == 0x0112) { int o = (int)X16(e + 8); return o >= 1 && o <= 8 ? o : 1; }
+            }
+#undef X16
+#undef X32
+            return 1;
+        }
+        i += 2 + len;
+    }
+    return 1;
+}
+static uint32_t *pic_load(const wchar_t *path, int tw, int th, int cover, int *ow, int *oh) {
+    typedef struct { UINT32 ver; void *cb; BOOL no_thread, no_codecs; } Start;
+    uint32_t *out = NULL;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD size = GetFileSize(f, NULL), got = 0;
+    BYTE *data = size > 16 && size < 60u * 1024 * 1024 ? (BYTE *)malloc(size) : NULL;
+    if (data && (!ReadFile(f, data, size, &got, NULL) || got != size)) { free(data); data = NULL; }
+    CloseHandle(f);
+    if (!data) return NULL;
+    HMODULE gp = LoadLibraryW(L"gdiplus.dll"), sh = LoadLibraryW(L"shlwapi.dll");
+#define GPF(ret, name, args) ret(WINAPI *name) args = gp ? (ret(WINAPI *) args)(void *)GetProcAddress(gp, #name) : NULL
+    GPF(int, GdiplusStartup, (ULONG_PTR *, const Start *, void *));
+    GPF(int, GdipCreateBitmapFromStream, (void *, void **));
+    GPF(int, GdipCreateFromHDC, (HDC, void **));
+    GPF(int, GdipSetInterpolationMode, (void *, int));
+    GPF(int, GdipSetPixelOffsetMode, (void *, int));
+    GPF(int, GdipDrawImageRectRectI, (void *, void *, int, int, int, int, int, int, int, int, int, void *, void *, void *));
+    GPF(int, GdipGetImageWidth, (void *, UINT *));
+    GPF(int, GdipGetImageHeight, (void *, UINT *));
+    GPF(int, GdipImageRotateFlip, (void *, int));
+    GPF(int, GdipDisposeImage, (void *));
+    GPF(int, GdipDeleteGraphics, (void *));
+#undef GPF
+    void *(WINAPI *mem_stream)(const BYTE *, UINT) = sh ? (void *(WINAPI *)(const BYTE *, UINT))(void *)GetProcAddress(sh, "SHCreateMemStream") : NULL;
+    static ULONG_PTR token;
+    Start in = {1, NULL, FALSE, FALSE};
+    IUnknown *st = NULL;
+    void *img = NULL, *gfx = NULL;
+    if (!GdiplusStartup || !GdipCreateBitmapFromStream || !GdipCreateFromHDC || !GdipSetInterpolationMode || !GdipDrawImageRectRectI || !GdipGetImageWidth ||
+        !GdipGetImageHeight || !GdipDisposeImage || !GdipDeleteGraphics || !mem_stream || (!token && GdiplusStartup(&token, &in, NULL) != 0)) { free(data); return NULL; }
+    st = (IUnknown *)mem_stream(data, size);
+    int turn = jpg_turn(data, size);
+    free(data); /* the stream has its own copy */
+    if (!st) return NULL;
+    if (GdipCreateBitmapFromStream(st, &img) != 0 || !img) { st->lpVtbl->Release(st); return NULL; }
+    UINT iw = 0, ih = 0;
+    if (turn > 1 && GdipImageRotateFlip) {
+        static const int FLIP[9] = {0, 0, 4, 2, 6, 5, 1, 7, 3};
+        GdipImageRotateFlip(img, FLIP[turn]);
+    }
+    GdipGetImageWidth(img, &iw);
+    GdipGetImageHeight(img, &ih);
+    if (iw >= 1 && ih >= 1 && iw <= 16000 && ih <= 16000) {
+        int sx = 0, sy = 0, sw = (int)iw, shh = (int)ih;
+        if (cover) { /* crop to the target's shape, from the middle */
+            if ((double)iw / ih > (double)tw / th) { sw = (int)((double)ih * tw / th + 0.5); sx = ((int)iw - sw) / 2; }
+            else { shh = (int)((double)iw * th / tw + 0.5); sy = ((int)ih - shh) / 2; }
+        } else {
+            double k = fmin(1.0, fmin((double)tw / iw, (double)th / ih));
+            tw = (int)(iw * k + 0.5); th = (int)(ih * k + 0.5);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+        }
+        if (sw < 1) sw = 1;
+        if (shh < 1) shh = 1;
+        BITMAPINFO bi = {0};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = tw; bi.bmiHeader.biHeight = -th; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        void *bits = NULL;
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (bmp && bits) {
+            HGDIOBJ old = SelectObject(dc, bmp);
+            for (int i = 0; i < tw * th; i++) ((uint32_t *)bits)[i] = 0xFF24262C; /* behind see-through pictures */
+            if (GdipCreateFromHDC(dc, &gfx) == 0) {
+                GdipSetInterpolationMode(gfx, 7);
+                if (GdipSetPixelOffsetMode) GdipSetPixelOffsetMode(gfx, 4);
+                int ok = GdipDrawImageRectRectI(gfx, img, 0, 0, tw, th, sx, sy, sw, shh, 2, NULL, NULL, NULL) == 0;
+                GdipDeleteGraphics(gfx);
+                GdiFlush();
+                if (ok && (out = (uint32_t *)malloc((size_t)tw * th * 4)) != NULL) {
+                    for (int i = 0; i < tw * th; i++) out[i] = ((uint32_t *)bits)[i] & 0xFFFFFF;
+                    *ow = tw; *oh = th;
+                }
+            }
+            SelectObject(dc, old);
+        }
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+    GdipDisposeImage(img);
+    st->lpVtbl->Release(st);
+    return out;
+}
+
+/* My theme's picture: decoded once, blurred once, then scaled to whatever is being drawn */
+static struct { uint32_t *raw, *px; int w, h, blur, tried; unsigned ver; } TPIC;
+static struct { uint32_t *px; int w, h; unsigned ver; } TPSC[4];
+static void frost(int x0, int y0, int x1, int y1, int r);
+static void tpic_reset(void) { free(TPIC.raw); free(TPIC.px); TPIC.raw = TPIC.px = NULL; TPIC.tried = 0; TPIC.ver++; }
+static int tpic_ready(void) {
+    if (!g_cust_pic) return 0;
+    if (!TPIC.raw && !TPIC.tried) {
+        wchar_t p[MAX_PATH];
+        TPIC.tried = 1;
+        data_file(L"theme_picture.img", p);
+        if (p[0]) TPIC.raw = pic_load(p, 1280, 1280, 0, &TPIC.w, &TPIC.h);
+        TPIC.ver++;
+    }
+    if (!TPIC.raw) return 0;
+    if (!TPIC.px || TPIC.blur != g_cust_blur) {
+        size_t n = (size_t)TPIC.w * TPIC.h * 4;
+        if (!TPIC.px) TPIC.px = (uint32_t *)malloc(n);
+        if (!TPIC.px) return 0;
+        memcpy(TPIC.px, TPIC.raw, n);
+        TPIC.blur = g_cust_blur;
+        if (g_cust_blur) { /* the same blur as the frosted bars, on the picture */
+            uint32_t *kp = g_px;
+            int kw = g_pw, kh = g_ph, big = TPIC.w > TPIC.h ? TPIC.w : TPIC.h;
+            g_px = TPIC.px; g_pw = TPIC.w; g_ph = TPIC.h;
+            int r = (int)(big * g_cust_blur * (0.5f + g_cust_blur * 0.05f) / 420.0f);
+            frost(0, 0, TPIC.w, TPIC.h, r < 1 ? 1 : r);
+            g_px = kp; g_pw = kw; g_ph = kh;
+        }
+        TPIC.ver++;
+    }
+    return 1;
+}
+static const uint32_t *tpic_scaled(int W, int H) { /* fills W x H, cropped from the middle */
+    static int next;
+    if (W < 2 || H < 2 || !tpic_ready()) return NULL;
+    for (int i = 0; i < 4; i++) if (TPSC[i].px && TPSC[i].w == W && TPSC[i].h == H && TPSC[i].ver == TPIC.ver) return TPSC[i].px;
+    int s = -1;
+    for (int i = 0; i < 4; i++) if (TPSC[i].px && TPSC[i].ver != TPIC.ver) s = i; /* an outdated one goes first */
+    if (s < 0) { s = next; next = (next + 1) % 4; }
+    free(TPSC[s].px);
+    TPSC[s].px = (uint32_t *)malloc((size_t)W * H * 4);
+    if (!TPSC[s].px) return NULL;
+    float k = fmaxf((float)W / TPIC.w, (float)H / TPIC.h), ox = (TPIC.w - W / k) / 2, oy = (TPIC.h - H / k) / 2;
+    int n = clampi((int)ceilf(1 / k), 1, 8);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int r = 0, g = 0, b = 0;
+            if (n == 1) { /* bigger than the picture: smooth between its pixels */
+                float fx = ox + (x + 0.5f) / k - 0.5f, fy = oy + (y + 0.5f) / k - 0.5f;
+                int ix = (int)floorf(fx), iy = (int)floorf(fy), ax = (int)((fx - ix) * 256), ay = (int)((fy - iy) * 256);
+                for (int j = 0; j < 4; j++) {
+                    int px = clampi(ix + (j & 1), 0, TPIC.w - 1), py = clampi(iy + (j >> 1), 0, TPIC.h - 1);
+                    int w = ((j & 1) ? ax : 256 - ax) * ((j >> 1) ? ay : 256 - ay);
+                    uint32_t q = TPIC.px[py * TPIC.w + px];
+                    r += (int)((q >> 16) & 255) * w; g += (int)((q >> 8) & 255) * w; b += (int)(q & 255) * w;
+                }
+                TPSC[s].px[y * W + x] = ((uint32_t)(r >> 16) << 16) | ((uint32_t)(g >> 16) << 8) | (uint32_t)(b >> 16);
+            } else {
+                for (int j = 0; j < n * n; j++) {
+                    int px = clampi((int)(ox + (x + (j % n + 0.5f) / n) / k), 0, TPIC.w - 1), py = clampi((int)(oy + (y + (j / n + 0.5f) / n) / k), 0, TPIC.h - 1);
+                    uint32_t q = TPIC.px[py * TPIC.w + px];
+                    r += (q >> 16) & 255; g += (q >> 8) & 255; b += q & 255;
+                }
+                TPSC[s].px[y * W + x] = ((uint32_t)(r / (n * n)) << 16) | ((uint32_t)(g / (n * n)) << 8) | (uint32_t)(b / (n * n));
+            }
+        }
+    TPSC[s].w = W; TPSC[s].h = H; TPSC[s].ver = TPIC.ver;
+    return TPSC[s].px;
+}
+static int art_photo(int x0, int y0, int x1, int y1) { /* the picture, mixed with the background color */
+    int W = x1 - x0, H = y1 - y0, a = g_cust_str * 256 / 10;
+    const uint32_t *src = tpic_scaled(W, H);
+    if (!src) return 0;
+    int br = GetRValue(C_BG), bg = GetGValue(C_BG), bb = GetBValue(C_BG);
+    for (int y = y0 > g_clip.top ? y0 : g_clip.top; y < y1 && y < g_clip.bottom; y++)
+        for (int x = x0 > g_clip.left ? x0 : g_clip.left; x < x1 && x < g_clip.right; x++) {
+            uint32_t q = src[(y - y0) * W + x - x0];
+            int r = br + ((((int)((q >> 16) & 255) - br) * a) >> 8), g = bg + ((((int)((q >> 8) & 255) - bg) * a) >> 8), b = bb + ((((int)(q & 255) - bb) * a) >> 8);
+            g_px[y * g_pw + x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    return 1;
+}
+/* colors that go with the picture: a dark (or light) background from its average, its most vivid color as the accent */
+static int tpic_colors(COLORREF *acc, COLORREF *acc2, COLORREF *bg) {
+    if (!tpic_ready()) return 0;
+    double sr = 0, sg = 0, sb = 0, n = 0;
+    static float hw[36], hr[36], hg[36], hb[36];
+    memset(hw, 0, sizeof(hw)); memset(hr, 0, sizeof(hr)); memset(hg, 0, sizeof(hg)); memset(hb, 0, sizeof(hb));
+    for (int y = 0; y < TPIC.h; y += 4)
+        for (int x = 0; x < TPIC.w; x += 4) {
+            uint32_t q = TPIC.raw[y * TPIC.w + x];
+            float r = (float)((q >> 16) & 255), g = (float)((q >> 8) & 255), b = (float)(q & 255);
+            sr += r; sg += g; sb += b; n++;
+            float mx = fmaxf(r, fmaxf(g, b)), mn = fminf(r, fminf(g, b)), d = mx - mn;
+            if (d < 30 || mx < 60) continue;
+            float h = mx == r ? fmodf((g - b) / d + 6, 6) : mx == g ? (b - r) / d + 2 : (r - g) / d + 4;
+            int k = clampi((int)(h * 6), 0, 35);
+            float w = d / mx * d; /* vivid pixels count more */
+            hw[k] += w; hr[k] += r * w; hg[k] += g * w; hb[k] += b * w;
+        }
+    if (n < 1) return 0;
+    COLORREF avg = RGB((int)(sr / n), (int)(sg / n), (int)(sb / n));
+    *bg = lerpc(avg, RGB(8, 10, 14), 0.84f);
+    int k1 = 0, k2 = -1;
+    for (int k = 1; k < 36; k++) if (hw[k] > hw[k1]) k1 = k;
+    for (int k = 0; k < 36; k++) { /* a second one, clearly another hue */
+        int d = abs(k - k1);
+        if (d > 18) d = 36 - d;
+        if (d >= 5 && hw[k] > 0 && (k2 < 0 || hw[k] > hw[k2])) k2 = k;
+    }
+    for (int i = 0; i < 2; i++) {
+        int k = i ? k2 : k1;
+        COLORREF c;
+        if (k < 0 || hw[k] <= 0) c = i ? lerpc(*acc, RGB(255, 255, 255), 0.45f) : RGB(90, 170, 255); /* a black & white picture */
+        else {
+            float r = hr[k] / hw[k], g = hg[k] / hw[k], b = hb[k] / hw[k], mx = fmaxf(r, fmaxf(g, b)), up = 235 / fmaxf(mx, 1);
+            c = RGB(clampi((int)(r * up), 0, 255), clampi((int)(g * up), 0, 255), clampi((int)(b * up), 0, 255));
+            if (luma(c) < 90) c = lerpc(c, RGB(255, 255, 255), (90 - luma(c)) / 200.0f + 0.05f);
+        }
+        if (i) *acc2 = c; else *acc = c;
+    }
+    return 1;
+}
+
+/* ---- seasonal theme art (v1.30) ---- */
+static float art_unit(int W) { float k = W / dpf(620); return dpf(1) * (k > 1 ? 1 : k < 0.2f ? 0.2f : k); } /* smaller in the tiny previews */
+static void art_tri(float ax, float ay, float bx, float by, float cx, float cy, COLORREF c, float a) { /* filled triangle */
+    float y0 = fminf(ay, fminf(by, cy)), y1 = fmaxf(ay, fmaxf(by, cy));
+    float P[3][4] = {{ax, ay, bx, by}, {bx, by, cx, cy}, {cx, cy, ax, ay}};
+    for (int y = (int)floorf(y0); y <= (int)y1; y++) {
+        float yy = y + 0.5f, l = 1e9f, r = -1e9f;
+        for (int i = 0; i < 3; i++) {
+            float x0 = P[i][0], ya = P[i][1], x1 = P[i][2], yb = P[i][3];
+            if ((yy < ya && yy < yb) || (yy > ya && yy > yb) || ya == yb) continue;
+            float x = x0 + (x1 - x0) * (yy - ya) / (yb - ya);
+            l = fminf(l, x); r = fmaxf(r, x);
+        }
+        if (r > l) hspan(y, l, r, c, a);
+    }
+}
+static void art_hill(int x0, int x1, int y1, float base, float amp, float f, float ph, COLORREF c, COLORREF edge, float a) { /* a rolling hill, lighter at its top edge */
+    int W = x1 - x0;
+    for (int x = x0; x < x1; x++) {
+        float k = (float)(x - x0) / W, y = base - amp * (0.6f * sinf(k * f + ph) + 0.4f * sinf(k * f * 2.3f + ph * 1.7f));
+        int iy = (int)y;
+        blend(x, iy, edge, a * (1 - (y - iy)));
+        for (int yy = iy + 1; yy < y1; yy++) blend(x, yy, yy < iy + 3 ? edge : c, a);
+    }
+}
+static float art_hill_y(float k, float base, float amp, float f, float ph) { return base - amp * (0.6f * sinf(k * f + ph) + 0.4f * sinf(k * f * 2.3f + ph * 1.7f)); }
+static void art_snowpine(float x, float base, float h, COLORREF c, COLORREF snow, float a) {
+    art_pine(x, base, h, c, a);
+    for (int tier = 0; tier < 3; tier++) { /* snow on each tier's top */
+        float top = base - h + tier * h * 0.24f, full = h * 0.42f, w = h * (0.16f + tier * 0.07f), cut = full * (tier ? 0.62f : 0.5f);
+        for (int y = (int)(top + (tier ? full * 0.34f : 0)); y < top + cut; y++) { float k = (y - top) / full; hspan(y, x - w * k, x + w * k * 0.55f, snow, a * 0.85f); }
+    }
+}
+static void art_winter(int x0, int y0, int x1, int y1, float t) {
+    int W = x1 - x0, H = y1 - y0;
+    float u = art_unit(W);
+    COLORREF snow = RGB(226, 240, 255);
+    for (int y = y0; y < y1; y++) hspan(y, (float)x0, (float)x1, RGB(40, 84, 140), 0.30f * (float)(y - y0) / H); /* lighter toward the horizon */
+    art_stars(x0, y0, x1, y0 + H / 2, W > dpx(300) ? 60 : 14, t, 0.55f, 1201);
+    float mx = x0 + W * 0.80f, my = y0 + H * 0.20f, R = 26 * u;
+    p_glow(mx, my, R * 5, snow, 0.20f);
+    p_circle(mx, my, R, 0, RGB(240, 246, 255), 0.92f);
+    p_circle(mx - R * 0.3f, my - R * 0.2f, R * 0.2f, 0, RGB(206, 220, 238), 0.7f);
+    p_circle(mx + R * 0.35f, my + R * 0.3f, R * 0.14f, 0, RGB(206, 220, 238), 0.7f);
+    float b1 = y1 - H * 0.26f, b2 = y1 - H * 0.17f, b3 = y1 - H * 0.08f;
+    art_hill(x0, x1, y1, b1, H * 0.05f, 5.0f, 0.6f, RGB(52, 82, 124), RGB(92, 128, 172), 1);
+    for (int i = 0; i < 15; i++) { /* far trees */
+        float k = (i + 0.2f + 0.6f * rnd01(i + 1301)) / 15;
+        art_snowpine(x0 + k * W, art_hill_y(k, b1, H * 0.05f, 5.0f, 0.6f) + 3 * u, H * (0.09f + 0.05f * rnd01(i + 1331)), RGB(24, 48, 72), RGB(128, 160, 198), 1);
+    }
+    art_hill(x0, x1, y1, b2, H * 0.04f, 4.2f, 2.4f, RGB(104, 138, 180), RGB(160, 190, 222), 1);
+    { /* a cabin with warm windows and smoke */
+        float cx = x0 + W * 0.20f, by = art_hill_y(0.20f, b2, H * 0.04f, 4.2f, 2.4f) + 6 * u, cw = 30 * u, ch = 26 * u;
+        for (int i = 0; i < 7; i++) {
+            float l = fmodf(t * 0.12f + i / 7.0f, 1.0f);
+            p_circle(cx + cw * 0.5f + sinf(l * 5 + i) * 4 * u + l * 16 * u, by - ch * 1.95f - l * 52 * u, (3 + l * 9) * u, 0, RGB(196, 212, 232), 0.30f * (1 - l));
+        }
+        p_rrect(cx + cw * 0.34f, by - ch * 1.95f, cx + cw * 0.34f + 9 * u, by - ch * 1.1f, 0, 0, RGB(74, 50, 44), 1);
+        p_rrect(cx - cw, by - ch, cx + cw, by + 4 * u, 1 * u, 0, RGB(92, 60, 46), 1);
+        for (int i = 1; i < 4; i++) p_fill_a((int)(cx - cw), (int)(by - ch * i / 4), (int)(cx + cw), (int)(by - ch * i / 4) + 1, RGB(50, 32, 26), 0.6f);
+        art_tri(cx - cw * 1.25f, by - ch, cx + cw * 1.25f, by - ch, cx, by - ch * 2.0f, RGB(70, 46, 40), 1);
+        art_tri(cx - cw * 1.25f, by - ch * 1.06f, cx + cw * 1.25f, by - ch * 1.06f, cx, by - ch * 2.14f, snow, 0.95f);
+        float fl = 0.85f + 0.15f * sinf(t * 2.1f) * sinf(t * 3.3f);
+        for (int i = 0; i < 2; i++) {
+            float wx = cx + (i ? 0.45f : -0.45f) * cw;
+            p_glow(wx, by - ch * 0.5f, 34 * u, C_ACC2, 0.35f * fl);
+            p_rrect(wx - 6 * u, by - ch * 0.78f, wx + 6 * u, by - ch * 0.30f, 1 * u, 0, RGB(255, 206, 120), fl);
+            p_line(wx, by - ch * 0.78f, wx, by - ch * 0.30f, 1.2f * u, RGB(92, 60, 46), 1);
+        }
+    }
+    static const float PINEX[6] = {0.04f, 0.38f, 0.50f, 0.72f, 0.86f, 0.97f};
+    for (int i = 0; i < 6; i++)
+        art_snowpine(x0 + PINEX[i] * W, art_hill_y(PINEX[i], b2, H * 0.04f, 4.2f, 2.4f) + 10 * u, H * (0.20f + 0.08f * rnd01(i + 1361)), RGB(14, 34, 50), RGB(190, 212, 236), 1);
+    art_hill(x0, x1, y1, b3, H * 0.03f, 3.4f, 4.4f, RGB(182, 206, 232), RGB(224, 238, 252), 1);
+    int n = W > dpx(300) ? 110 : 26;
+    for (int i = 0; i < n; i++) { /* snow: near flakes are bigger and faster */
+        float z = rnd01(i * 3 + 1401), life = fmodf(t * (0.035f + 0.06f * z) + rnd01(i * 3 + 1402), 1.0f);
+        float sx = x0 + fmodf(rnd01(i * 3 + 1403) * W + sinf(t * (0.5f + z) + i) * 12 * u + t * 6 * u * z + W, (float)W), sy = y0 - 6 * u + life * (H + 12 * u);
+        p_circle(sx, sy, (1.0f + 2.0f * z * z) * u + 0.3f, 0, RGB(255, 255, 255), 0.35f + 0.5f * z);
+    }
+}
+static void art_bat(float x, float y, float s, float flap, COLORREF c, float a) { /* wings up / down with flap -1..1 */
+    for (int d = -1; d <= 1; d += 2) {
+        float ex = x + d * s * 0.55f, ey = y - s * 0.42f * flap, tx = x + d * s, ty = y - s * 0.10f * flap;
+        art_tri(x, y - s * 0.10f, ex, ey, x + d * s * 0.42f, y + s * 0.20f, c, a);
+        art_tri(ex, ey, tx, ty, x + d * s * 0.42f, y + s * 0.20f, c, a);
+        art_tri(x + d * s * 0.03f, y - s * 0.1f, x + d * s * 0.13f, y - s * 0.34f, x + d * s * 0.16f, y - s * 0.06f, c, a); /* ears */
+    }
+    p_circle(x, y, s * 0.17f, 0, c, a);
+}
+static void art_pumpkin(float x, float base, float R, float t, int seed) {
+    static const COLORREF SH[3] = {RGB(206, 88, 14), RGB(236, 112, 22), RGB(255, 138, 40)};
+    float cy = base - R * 0.78f, fl = 0.8f + 0.2f * sinf(t * 5.3f + seed * 2) * sinf(t * 3.1f + seed);
+    p_glow(x, cy, R * 3.0f, RGB(255, 130, 30), 0.26f * fl);
+    p_rrect(x - R * 0.10f, cy - R * 1.06f, x + R * 0.14f, cy - R * 0.60f, R * 0.06f, 0, RGB(84, 110, 50), 1);
+    for (int i = 0; i < 3; i++) { /* ribs, outside in */
+        float off = R * (0.62f - i * 0.31f), rr = R * 0.78f;
+        p_circle(x - off, cy, rr, 0, SH[i], 1);
+        p_circle(x + off, cy, rr, 0, SH[i], 1);
+    }
+    COLORREF g = lerpc(RGB(255, 190, 60), RGB(255, 240, 150), fl);
+    for (int d = -1; d <= 1; d += 2) art_tri(x + d * R * 0.62f, cy - R * 0.02f, x + d * R * 0.16f, cy - R * 0.02f, x + d * R * (seed & 1 ? 0.50f : 0.36f), cy - R * 0.42f, g, 1);
+    art_tri(x - R * 0.10f, cy + R * 0.16f, x + R * 0.10f, cy + R * 0.16f, x, cy, g, 1);
+    for (int i = 0; i < 6; i++) { /* a toothy grin */
+        float a = x - R * 0.66f + i * R * 0.22f, sag = R * (0.34f + 0.10f * (1 - fabsf(i - 2.5f) / 2.5f));
+        art_tri(a, cy + R * 0.20f + (sag - R * 0.34f), a + R * 0.22f, cy + R * 0.20f + (sag - R * 0.34f), a + R * 0.11f, cy + sag + R * 0.10f, g, 1);
+    }
+}
+static void art_branch(float x, float y, float an, float len, float w, int depth, int seed, COLORREF c) {
+    float ex = x + cosf(an) * len, ey = y + sinf(an) * len;
+    p_line(x, y, ex, ey, w, c, 1);
+    if (depth <= 0) return;
+    for (int i = 0; i < 2 + (depth > 2); i++)
+        art_branch(ex, ey, an + (i == 0 ? -0.5f : i == 1 ? 0.45f : 0.05f) * (0.7f + 0.7f * rnd01(seed * 7 + i)), len * (0.62f + 0.16f * rnd01(seed * 11 + i)), w * 0.64f, depth - 1, seed * 3 + i + 1, c);
+}
+static void art_halloween(int x0, int y0, int x1, int y1, float t) {
+    int W = x1 - x0, H = y1 - y0, big = W > dpx(300);
+    float u = art_unit(W);
+    COLORREF dark = RGB(9, 6, 13);
+    for (int y = y0; y < y1; y++) hspan(y, (float)x0, (float)x1, RGB(110, 48, 120), 0.34f * powf((float)(y - y0) / H, 1.4f)); /* purple dusk */
+    art_stars(x0, y0, x1, y0 + H / 2, big ? 40 : 8, t, 0.4f, 1501);
+    float mx = x0 + W * 0.72f, my = y0 + H * 0.27f, R = 62 * u;
+    p_glow(mx, my, R * 3.2f, RGB(255, 170, 80), 0.26f);
+    p_circle(mx, my, R, 0, RGB(255, 206, 132), 0.96f);
+    p_circle(mx - R * 0.34f, my - R * 0.24f, R * 0.20f, 0, RGB(238, 178, 102), 0.7f);
+    p_circle(mx + R * 0.26f, my + R * 0.30f, R * 0.26f, 0, RGB(238, 178, 102), 0.6f);
+    p_circle(mx + R * 0.40f, my - R * 0.36f, R * 0.12f, 0, RGB(238, 178, 102), 0.6f);
+    for (int i = 0; i < 3; i++) { /* thin clouds sliding across the moon */
+        float cx = mx + fmodf(t * (5 + i * 2) * u + i * 150 * u, 420 * u) - 210 * u, cy = my + (i - 0.8f) * R * 0.5f;
+        for (int k = 0; k < 5; k++) p_circle(cx + (k - 2) * 26 * u, cy + sinf(k * 1.9f + i) * 4 * u, (12 - abs(k - 2) * 3) * u, 0, RGB(60, 34, 72), 0.34f);
+    }
+    float b1 = y1 - H * 0.16f, b2 = y1 - H * 0.07f;
+    art_hill(x0, x1, y1, b1, H * 0.05f, 4.0f, 1.2f, RGB(30, 16, 38), RGB(62, 34, 74), 1);
+    { /* a crooked house on the hill */
+        float hx = x0 + W * 0.52f, hy = art_hill_y(0.52f, b1, H * 0.05f, 4.0f, 1.2f) + 4 * u;
+        COLORREF hc = RGB(20, 11, 27);
+        p_rrect(hx - 22 * u, hy - 44 * u, hx + 22 * u, hy, 0, 0, hc, 1);
+        art_tri(hx - 30 * u, hy - 44 * u, hx + 30 * u, hy - 44 * u, hx + 3 * u, hy - 76 * u, hc, 1);
+        p_rrect(hx + 18 * u, hy - 66 * u, hx + 36 * u, hy, 0, 0, hc, 1);
+        art_tri(hx + 13 * u, hy - 66 * u, hx + 41 * u, hy - 66 * u, hx + 29 * u, hy - 98 * u, hc, 1);
+        float fl = sinf(t * 7) * sinf(t * 2.3f) > -0.55f ? 1.0f : 0.35f; /* a bulb that flickers now and then */
+        p_rrect(hx - 13 * u, hy - 34 * u, hx - 4 * u, hy - 21 * u, u, 0, RGB(255, 176, 60), 0.9f * fl);
+        p_rrect(hx + 5 * u, hy - 34 * u, hx + 14 * u, hy - 21 * u, u, 0, RGB(255, 176, 60), 0.9f);
+        p_rrect(hx + 23 * u, hy - 56 * u, hx + 31 * u, hy - 44 * u, u, 0, RGB(255, 176, 60), 0.75f);
+    }
+    for (int i = 0; i < (big ? 8 : 4); i++) { /* bats */
+        float sp = 0.018f + 0.022f * rnd01(i + 1601), dir = i & 1 ? 1.0f : -1.0f, l = fmodf(t * sp + rnd01(i + 1602), 1.0f);
+        float bx = dir > 0 ? x0 - 30 * u + l * (W + 60 * u) : x1 + 30 * u - l * (W + 60 * u);
+        float by = y0 + H * (0.10f + 0.34f * rnd01(i + 1603)) + sinf(t * 1.7f + i * 2) * 14 * u;
+        art_bat(bx, by, (11 + 12 * rnd01(i + 1604)) * u, sinf(t * (9 + 3 * rnd01(i + 1605)) + i), lerpc(dark, RGB(74, 44, 92), 0.5f), 1);
+    }
+    art_hill(x0, x1, y1, b2, H * 0.02f, 3.0f, 3.9f, RGB(13, 8, 18), RGB(40, 22, 50), 1);
+    art_branch(x0 + W * 0.06f, b2 + 8 * u, -1.42f, 52 * u, 10 * u, big ? 5 : 3, 5, dark); /* a bare tree */
+    for (int i = 0; i < 9; i++) { /* a broken fence */
+        float fx = x0 + W * (0.24f + i * 0.028f), fy = b2 + 6 * u, fh = (20 + 6 * rnd01(i + 1621)) * u, tl = (rnd01(i + 1622) - 0.5f) * 8 * u;
+        p_line(fx, fy, fx + tl, fy - fh, 3.4f * u, dark, 1);
+        art_tri(fx + tl - 2.2f * u, fy - fh, fx + tl + 2.2f * u, fy - fh, fx + tl, fy - fh - 6 * u, dark, 1);
+    }
+    p_line(x0 + W * 0.235f, b2 - 7 * u, x0 + W * 0.475f, b2 - 9 * u, 2.2f * u, dark, 1);
+    art_pumpkin(x0 + W * 0.88f, b2 + 14 * u, 24 * u, t, 1);
+    art_pumpkin(x0 + W * 0.79f, b2 + 18 * u, 16 * u, t, 2);
+    art_pumpkin(x0 + W * 0.17f, b2 + 18 * u, 18 * u, t, 3);
+    for (int i = 0; i < 4; i++) { /* fog creeping along the ground */
+        float fx = x0 + W * (0.5f + 0.6f * sinf(t * 0.05f * (1 + i * 0.3f) + i * 1.9f));
+        p_glow(fx, (float)y1 - 6 * u, W * 0.30f, RGB(150, 110, 180), 0.16f);
+    }
+}
+static void art_palm(float x, float base, float h, float t, float dir) {
+    float px = x, py = base;
+    COLORREF bark = RGB(150, 108, 70);
+    for (int i = 1; i <= 10; i++) { /* a bent trunk */
+        float k = i / 10.0f, nx = x + dir * h * 0.30f * k * k, ny = base - h * k;
+        p_line(px, py, nx, ny, h * (0.075f - 0.035f * k), i & 1 ? bark : RGB(132, 94, 60), 1);
+        px = nx; py = ny;
+    }
+    for (int f = 0; f < 8; f++) { /* fronds, swaying */
+        float an = -3.3f + f * 0.52f + 0.05f * sinf(t * 0.9f + f), L = h * (0.52f + 0.08f * rnd01(f + 1701)), lx = px, ly = py;
+        COLORREF g = f & 1 ? RGB(44, 150, 84) : RGB(28, 124, 76);
+        for (int i = 1; i <= 9; i++) {
+            float k = i / 9.0f, nx = px + cosf(an) * L * k, ny = py + sinf(an) * L * k * 0.75f + L * 0.55f * k * k;
+            float wv = h * 0.085f * sinf(3.1416f * fminf(k + 0.12f, 1));
+            p_line(lx, ly, nx, ny, wv + 0.8f, g, 1);
+            lx = nx; ly = ny;
+        }
+    }
+    for (int i = 0; i < 3; i++) p_circle(px + (i - 1) * h * 0.045f, py + h * 0.045f, h * 0.034f, 0, RGB(104, 70, 44), 1);
+}
+static void art_summer(int x0, int y0, int x1, int y1, float t) {
+    int W = x1 - x0, H = y1 - y0, big = W > dpx(300);
+    float u = art_unit(W);
+    for (int y = y0; y < y1; y++) { float k = (float)(y - y0) / H; hspan(y, (float)x0, (float)x1, lerpc(RGB(96, 190, 236), RGB(212, 242, 250), fminf(k * 1.5f, 1)), 1); }
+    float sx = x0 + W * 0.80f, sy = y0 + H * 0.19f, R = 30 * u;
+    p_glow(sx, sy, R * 6, RGB(255, 246, 190), 0.55f);
+    for (int i = 0; i < 12; i++) { /* rays, slowly turning */
+        float a = i * 0.5236f + t * 0.06f, r0 = R * 1.35f, r1 = R * (i & 1 ? 1.75f : 2.0f);
+        p_line(sx + cosf(a) * r0, sy + sinf(a) * r0, sx + cosf(a) * r1, sy + sinf(a) * r1, 3.4f * u, RGB(255, 214, 92), 0.9f);
+    }
+    p_circle(sx, sy, R, 0, RGB(255, 214, 92), 1);
+    for (int i = 0; i < 4; i++) { /* clouds */
+        float cx = x0 + fmodf(rnd01(i + 1801) * W + t * (3 + 2 * i) * u, W + 160 * u) - 80 * u;
+        art_cloud(cx, y0 + H * (0.08f + 0.085f * i), (20 + 6 * rnd01(i + 1802)) * u, RGB(255, 255, 255), 0.85f);
+    }
+    for (int i = 0; i < (big ? 4 : 2); i++) { /* gulls */
+        float gx = x0 + fmodf(rnd01(i + 1811) * W + t * 9 * u, (float)W), gy = y0 + H * (0.24f + 0.10f * rnd01(i + 1812)) + sinf(t + i) * 5 * u, s = 8 * u, fl = 0.35f + 0.25f * sinf(t * 4 + i);
+        p_line(gx - s, gy - s * fl, gx, gy, 1.7f * u, RGB(70, 96, 112), 0.8f);
+        p_line(gx, gy, gx + s, gy - s * fl, 1.7f * u, RGB(70, 96, 112), 0.8f);
+    }
+    float hy = y0 + H * 0.60f, shore = y0 + H * 0.82f;
+    for (int y = (int)hy; y < y1; y++) hspan(y, (float)x0, (float)x1, lerpc(RGB(28, 138, 186), RGB(96, 214, 214), clamp01((y - hy) / (shore - hy))), 1); /* sea */
+    { /* a sailboat on the horizon */
+        float bx = x0 + fmodf(W * 0.44f + t * 2.2f * u, W + 80 * u) - 40 * u, by = hy + 5 * u + sinf(t * 1.2f) * u;
+        art_tri(bx - 1.5f * u, by - 34 * u, bx - 1.5f * u, by - 4 * u, bx - 17 * u, by - 4 * u, RGB(255, 255, 255), 1);
+        art_tri(bx + 1.5f * u, by - 28 * u, bx + 1.5f * u, by - 4 * u, bx + 15 * u, by - 4 * u, RGB(255, 112, 84), 1);
+        art_tri(bx - 18 * u, by - 2 * u, bx + 18 * u, by - 2 * u, bx, by + 12 * u, RGB(112, 72, 50), 1);
+    }
+    for (int i = 0; i < 26; i++) { /* glints on the water */
+        float k = rnd01(i + 1821), wy = hy + (shore - hy) * (0.06f + 0.84f * k), wl = (8 + 30 * k) * u;
+        float wx = x0 + fmodf(rnd01(i + 1822) * W + sinf(t * 0.5f + i) * 14 * u + W, (float)W);
+        p_line(wx, wy, wx + wl, wy, (0.8f + 1.4f * k) * u, RGB(255, 255, 255), 0.25f + 0.30f * (0.5f + 0.5f * sinf(t * 1.6f + i * 1.3f)));
+    }
+    float tide = 5 * u * sinf(t * 0.7f); /* the sand, with foam washing up and back */
+    for (int x = x0; x < x1; x++) {
+        float k = (float)(x - x0) / W, y = shore + 6 * u * sinf(k * 7 + 0.6f) + 3 * u * sinf(k * 17 + t * 0.5f) + tide;
+        for (int yy = (int)y; yy < y1; yy++) {
+            float d = yy - y;
+            blend(x, yy, d < 5 * u ? RGB(255, 255, 255) : d < 15 * u ? RGB(226, 198, 148) : RGB(246, 224, 176), d < 1 ? d : d < 5 * u ? 0.95f : 1);
+        }
+    }
+    for (int i = 0; i < (big ? 70 : 12); i++) p_circle(x0 + rnd01(i * 2 + 1841) * W, shore + 22 * u + rnd01(i * 2 + 1842) * (y1 - shore - 22 * u), 0.9f * u, 0, RGB(206, 176, 124), 0.8f);
+    { /* a striped umbrella */
+        float ux = x0 + W * 0.66f, uy = (float)y1 - H * 0.03f, ur = 40 * u, cy = uy - 52 * u;
+        p_line(ux, uy, ux, cy - ur * 0.4f, 3 * u, RGB(240, 240, 240), 1);
+        for (int y = (int)(cy - ur * 0.86f); y < cy; y++) {
+            float h = (cy - y) / (ur * 0.86f), half = ur * 1.15f * sqrtf(fmaxf(0, 1 - h * h));
+            for (int s = -3; s < 3; s++) hspan(y, ux + half * s / 3.0f, ux + half * (s + 1) / 3.0f, (s & 1) ? RGB(255, 112, 84) : RGB(255, 250, 240), 1);
+        }
+        p_rrect(ux - ur * 1.0f, uy - 3 * u, ux + ur * 0.1f, uy + 4 * u, 2 * u, 0, RGB(0, 150, 190), 1); /* towel */
+    }
+    { /* a beach ball */
+        float bx = x0 + W * 0.87f, by = (float)y1 - H * 0.055f, br = 13 * u, a0 = sinf(t * 0.6f) * 0.5f;
+        static const COLORREF BC[6] = {RGB(255, 112, 84), RGB(255, 255, 255), RGB(0, 150, 200), RGB(255, 255, 255), RGB(255, 206, 76), RGB(255, 255, 255)};
+        for (int i = 0; i < 6; i++) p_arc(bx, by, br / 2, br, a0 + i * 1.0472f, 1.0872f, BC[i], 1);
+        p_circle(bx, by, br * 0.2f, 0, RGB(255, 255, 255), 1);
+    }
+    art_palm(x0 + W * 0.07f, (float)y1 - H * 0.02f, H * 0.50f, t, 1);
+    if (big) art_palm(x0 + W * 0.015f, (float)y1 + H * 0.02f, H * 0.38f, t + 2, 1);
+}
+
+/* ---- seasonal themes by date ---- */
+static int season_now(int *key) { /* the theme for today's date, or -1; key = which season of which year */
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+#ifdef CH_TEST
+    { wchar_t v[12]; if (GetEnvironmentVariableW(L"CH_DATE", v, 12)) { int d = _wtoi(v); st.wYear = (WORD)(d / 10000); st.wMonth = (WORD)(d / 100 % 100); st.wDay = (WORD)(d % 100); } }
+#endif
+    int m = st.wMonth, y = st.wYear;
+    if (m == 12 || m <= 2) { *key = (m == 12 ? y : y - 1) * 10 + 1; return TH_WINTER; }
+    if (m == 10) { *key = y * 10 + 2; return TH_HALLOWEEN; }
+    if (m >= 6 && m <= 8) { *key = y * 10 + 3; return TH_SUMMER; }
+    *key = 0;
+    return -1;
+}
+/* Puts the season's theme on once when its season starts, and your own back when it ends. Picking another theme
+   during the season is left alone. Returns 1 if S.theme changed. */
+static int season_check(void) {
+    if (!g_ini[0] || g_safe || g_no_save) return 0;
+    int key, want = season_now(&key), was = ini_get(L"season_theme", -1), changed = 0;
+    if (!g_season_on) want = -1;
+    if (was >= 0 && was != want) { /* over (or switched off) */
+        if (S.theme == was) {
+            int prev = ini_get(L"season_prev", TH_LAUNCHER);
+            if (prev < 0 || prev >= NTHEMES || (theme_tester_only(prev) && !g_is_tester) || (theme_owner_only(prev) && !g_is_owner)) prev = TH_LAUNCHER;
+            S.theme = prev;
+            changed = 1;
+        }
+        ini_set(L"season_theme", -1);
+    }
+    if (want >= 0 && ini_get(L"season_done", 0) != key) {
+        ini_set(L"season_done", key);
+        if (S.theme != want) {
+            ini_set(L"season_prev", S.theme);
+            ini_set(L"season_theme", want);
+            S.theme = want;
+            changed = 1;
+        }
+    }
+    if (changed) { ini_set(L"theme", S.theme); log_info(L"seasonal theme: now theme %d", S.theme); }
+    return changed;
+}
+
 static void ui_deco(int x0, int y0, int x1, int y1) {
     RECT old = g_clip;
     SetRect(&g_clip, x0, y0, x1, y1);
@@ -6900,6 +7720,12 @@ static void ui_deco(int x0, int y0, int x1, int y1) {
     case DECO_FOREST: art_forest(x0, y0, x1, y1, ui_anim_t()); break;
     case DECO_TERMINAL: art_terminal(x0, y0, x1, y1, ui_anim_t()); break;
     case DECO_CANDY: art_candy(x0, y0, x1, y1, ui_anim_t()); break;
+    case DECO_WINTER: art_winter(x0, y0, x1, y1, ui_anim_t()); break;
+    case DECO_HALLOWEEN: art_halloween(x0, y0, x1, y1, ui_anim_t()); break;
+    case DECO_SUMMER: art_summer(x0, y0, x1, y1, ui_anim_t()); break;
+    case DECO_PHOTO:
+        if (!art_photo(x0, y0, x1, y1)) p_glow((float)(x1 - dpx(40)), (float)-dpx(40), dpf(360), C_ACCENT, 0.13f);
+        break;
     case DECO_PLAIN: p_glow((float)(x1 - dpx(60)), (float)(y0 - dpx(60)), dpf(320), C_ACCENT, 0.05f); break;
     default: /* grid + accent glow in the top-right corner (the original look) */
         for (int gx = x0 + gs; gx < x1; gx += gs) for (int y = y0; y < y1; y++) blend(gx, y, ink, 0.022f);
@@ -6907,7 +7733,7 @@ static void ui_deco(int x0, int y0, int x1, int y1) {
         p_glow((float)(x1 - dpx(40)), (float)-dpx(40), dpf(360), C_ACCENT, 0.13f);
         break;
     }
-    if (g_th.deco != DECO_DRIVE && W > dpx(300)) art_vignette(x0, y0, x1, y1); /* depth on every theme (not the tiny previews) */
+    if (g_th.deco != DECO_DRIVE && g_th.deco != DECO_PHOTO && g_th.deco != DECO_SUMMER && W > dpx(300)) art_vignette(x0, y0, x1, y1); /* depth on every theme (not the tiny previews) */
     g_clip = old;
 }
 
@@ -8653,6 +9479,114 @@ static void news_sched_kick(void) {
     HANDLE th = CreateThread(NULL, 0, news_sched_thread, NULL, 0, NULL);
     if (th) CloseHandle(th); else InterlockedExchange(&g_ns_busy, 0);
 }
+/* A small "pick a date and time" window (Windows' date and time pickers). Returns a unix time, or 0. */
+static long long g_pt_result;
+static HWND g_pt_date, g_pt_time;
+static LRESULT CALLBACK pt_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        if (LOWORD(wp) == IDOK) {
+            SYSTEMTIME d, t, lt, ut;
+            FILETIME uf;
+            DateTime_GetSystemtime(g_pt_date, &d);
+            DateTime_GetSystemtime(g_pt_time, &t);
+            lt = d;
+            lt.wHour = t.wHour; lt.wMinute = t.wMinute; lt.wSecond = 0; lt.wMilliseconds = 0;
+            if (!TzSpecificLocalTimeToSystemTime(NULL, &lt, &ut)) ut = lt;
+            SystemTimeToFileTime(&ut, &uf);
+            ULARGE_INTEGER q;
+            q.LowPart = uf.dwLowDateTime; q.HighPart = uf.dwHighDateTime;
+            g_pt_result = (long long)(q.QuadPart / 10000000ULL) - 11644473600LL;
+        }
+        DestroyWindow(h);
+        return 0;
+    }
+    if (msg == WM_CLOSE) { DestroyWindow(h); return 0; }
+    if (msg == WM_CTLCOLORSTATIC) { SetBkMode((HDC)wp, TRANSPARENT); SetTextColor((HDC)wp, C_TEXT); return (LRESULT)GetStockObject(NULL_BRUSH); }
+    if (msg == WM_ERASEBKGND) { RECT r; GetClientRect(h, &r); HBRUSH b = CreateSolidBrush(C_BG); FillRect((HDC)wp, &r, b); DeleteObject(b); return 1; }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+static long long pick_time(HWND owner) {
+    static int reg;
+    INITCOMMONCONTROLSEX ic = {sizeof(ic), ICC_DATE_CLASSES};
+    InitCommonControlsEx(&ic);
+    if (!reg) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = pt_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"CrosshairPickTime";
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        reg = RegisterClassW(&wc) != 0;
+    }
+    RECT orc;
+    GetWindowRect(owner, &orc);
+    int W = dpx(340), H = dpx(190);
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CrosshairPickTime", L"Post the announcement at", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             (orc.left + orc.right - W) / 2, (orc.top + orc.bottom - H) / 2, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (!h) return 0;
+    HFONT f = F_SMALL;
+    HWND l1 = CreateWindowW(L"STATIC", L"Date", WS_CHILD | WS_VISIBLE, dpx(20), dpx(20), dpx(120), dpx(20), h, NULL, NULL, NULL);
+    HWND l2 = CreateWindowW(L"STATIC", L"Time", WS_CHILD | WS_VISIBLE, dpx(180), dpx(20), dpx(120), dpx(20), h, NULL, NULL, NULL);
+    g_pt_date = CreateWindowW(DATETIMEPICK_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | DTS_SHORTDATEFORMAT, dpx(20), dpx(44), dpx(140), dpx(28), h, NULL, NULL, NULL);
+    g_pt_time = CreateWindowW(DATETIMEPICK_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | DTS_TIMEFORMAT, dpx(180), dpx(44), dpx(140), dpx(28), h, NULL, NULL, NULL);
+    HWND ok = CreateWindowW(L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, W - dpx(200), H - dpx(84), dpx(80), dpx(30), h, (HMENU)IDOK, NULL, NULL);
+    HWND ca = CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, W - dpx(110), H - dpx(84), dpx(80), dpx(30), h, (HMENU)IDCANCEL, NULL, NULL);
+    HWND all[6] = {l1, l2, g_pt_date, g_pt_time, ok, ca};
+    for (int i = 0; i < 6; i++) SendMessageW(all[i], WM_SETFONT, (WPARAM)f, TRUE);
+    { /* start at the next whole hour */
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        st.wHour = (WORD)((st.wHour + 1) % 24); st.wMinute = 0; st.wSecond = 0;
+        DateTime_SetSystemtime(g_pt_time, GDT_VALID, &st);
+    }
+    g_pt_result = 0;
+    EnableWindow(owner, FALSE);
+    ShowWindow(h, SW_SHOW);
+    MSG m;
+    while (IsWindow(h) && GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(h, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    return g_pt_result;
+}
+static void tedit_set_utf8(const char *u);
+/* the scheduled announcement back into the box, to change it */
+static int news_sched_load(void) {
+    wchar_t ip[MAX_PATH], tw[32] = L"";
+    pub_path(L"publisher.ini", ip);
+    if (!ip[0]) return 0;
+    GetPrivateProfileStringW(L"news_sched", L"when", L"", tw, 32, ip);
+    if (!tw[0]) return 0;
+    int ok = 0;
+    wchar_t *wb = (wchar_t *)malloc(64 * 1024 * sizeof(wchar_t));
+    char *b64 = (char *)malloc(64 * 1024);
+    BYTE *raw = (BYTE *)malloc(48 * 1024);
+    if (wb && b64 && raw) {
+        GetPrivateProfileStringW(L"news_sched", L"text", L"", wb, 64 * 1024, ip);
+        WideCharToMultiByte(CP_ACP, 0, wb, -1, b64, 64 * 1024, NULL, NULL);
+        DWORD n = 48 * 1024 - 1;
+        if (b64[0] && CryptStringToBinaryA(b64, 0, CRYPT_STRING_BASE64, raw, &n, NULL, NULL)) {
+            raw[n] = 0;
+            g_nwhen = _wtoi64(tw);
+            g_nexp_days = 0;
+            char *ex = strstr((char *)raw, "# expires:");
+            if (ex) { /* back to "remove after N days", and the line itself comes out of the box */
+                long long e = _atoi64(ex + 10);
+                g_nexp_days = clampi((int)((e - g_nwhen + 43200) / 86400), 1, 14);
+                char *eol = strchr(ex, '\n');
+                memmove(ex, eol ? eol + 1 : ex + strlen(ex), strlen(eol ? eol + 1 : ex + strlen(ex)) + 1);
+            }
+            for (size_t L = strlen((char *)raw); L && (raw[L - 1] == '\n' || raw[L - 1] == '\r'); L--) raw[L - 1] = 0;
+            tedit_set_utf8((char *)raw);
+            ok = 1;
+        }
+    }
+    free(wb);
+    free(b64);
+    free(raw);
+    return ok;
+}
 static void news_when_menu(HWND h, int which) { /* the Post / Remove after choices */
     HMENU m = CreatePopupMenu();
     wchar_t t[80], ip[MAX_PATH], tw[32] = L"";
@@ -8670,7 +9604,12 @@ static void news_when_menu(HWND h, int which) { /* the Post / Remove after choic
         opt[n] = tm18; fmt_local(tm18, tw); _snwprintf(t, 80, L"Tomorrow evening (%s)", tw); AppendMenuW(m, MF_STRING | (g_nwhen == tm18 ? MF_CHECKED : 0), 1 + n, t); n++;
         tw[0] = 0;
         if (ip[0]) GetPrivateProfileStringW(L"news_sched", L"when", L"", tw, 32, ip);
-        if (tw[0]) { AppendMenuW(m, MF_SEPARATOR, 0, NULL); AppendMenuW(m, MF_STRING, 99, L"Cancel the scheduled announcement"); }
+        AppendMenuW(m, MF_STRING, 97, L"Pick a date and time...");
+        if (tw[0]) {
+            AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(m, MF_STRING, 98, L"Edit the scheduled announcement");
+            AppendMenuW(m, MF_STRING, 99, L"Cancel the scheduled announcement");
+        }
     } else {
         static const wchar_t *L2[] = {L"Never", L"After 1 day", L"After 3 days", L"After 1 week", L"After 2 weeks"};
         static const int D[] = {0, 1, 3, 7, 14};
@@ -8681,6 +9620,13 @@ static void news_when_menu(HWND h, int which) { /* the Post / Remove after choic
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, 0, h, NULL);
     DestroyMenu(m);
     if (cmd == 99 && ip[0]) { WritePrivateProfileStringW(L"news_sched", NULL, NULL, ip); wcscpy(g_tstatus, L"The scheduled announcement was cancelled."); g_twarn = 0; }
+    else if (cmd == 98) {
+        if (news_sched_load()) { wcscpy(g_tstatus, L"This is the scheduled announcement. Change it (or its time) and Save to reschedule it."); g_twarn = 0; }
+    } else if (cmd == 97) {
+        long long t = pick_time(h);
+        if (t > now + 60) g_nwhen = t;
+        else if (t) { wcscpy(g_tstatus, L"That time has already passed: pick one in the future."); g_twarn = 1; }
+    }
     else if (cmd >= 1 && cmd <= n) { if (!which) g_nwhen = opt[cmd - 1]; else g_nexp_days = (int)opt[cmd - 1]; }
     InvalidateRect(h, NULL, FALSE);
 }
@@ -9549,9 +10495,11 @@ static void history_dialog(void) {
 #define NHID 96
 typedef struct {
     char ver[16];
-    int n[7];             /* 0 crash, 1 error, 2 undone, 3 report, 4 roblox crash, 5 tester ok, 6 usage */
-    char pcs[7][NHID][9]; /* distinct install / user ids per kind */
-    int npc[7];
+    int n[8];             /* 0 crash, 1 error, 2 undone, 3 report, 4 roblox crash, 5 tester ok, 6 usage, 7 feedback */
+    char pcs[8][NHID][9]; /* distinct install / user ids per kind */
+    int npc[8];
+    int fb_good;          /* feedback: "Good" (the rest of n[7] is "Needs work") */
+    wchar_t fb_last[90];  /* the newest feedback comment */
     wchar_t reason[3][120]; int rcount[3]; char rkey[3][9]; /* top crash / error reasons and their crash keys */
     char first[11];       /* newest message date for this version */
     int st_sum, st_n, st_max; /* startup time (ms) from usage stats */
@@ -9561,7 +10509,7 @@ static int g_nhv, g_hlth_msgs, g_hlhov = -1, g_hlsetup;
 static wchar_t g_hlstatus[300];
 static HWND g_hldlg, g_hltok, g_hlchan;
 static RECT g_hlsave, g_hlrefresh, g_hlchange, g_hlclose, g_hltokbox, g_hlchanbox, g_hltest, g_hltest2;
-enum { HL_SAVE = 1, HL_REFRESH, HL_CHANGE, HL_CLOSE, HL_TEST, HL_AP, HL_ROW = 100 };
+enum { HL_SAVE = 1, HL_REFRESH, HL_CHANGE, HL_CLOSE, HL_TEST, HL_AP, HL_ADOPT, HL_PLOT, HL_ADR = 20, HL_ROW = 100 };
 static RECT g_hlap;
 static int autopause_on(void);
 static void autopause_set(int on);
@@ -10023,6 +10971,161 @@ static void cg_name(const CrashGrp *g, char *out, int cap) {
         strcpy(out + k, "...");
     }
 }
+/* ---- Adoption: how many players are on each version, day by day. Only from usage stats (players who turned that
+   on), one line a week and one right after an update: a player counts on their newest version for 14 days after
+   their last line. Each version keeps its color whatever range is shown. ---- */
+#define AD_DAYS 90
+#define AD_ACTIVE 14
+#define AD_NV 5 /* the 5 newest versions get a color, the rest are "Older" */
+typedef struct { int day, pc, v; char ver[16], id[9]; } AdRow;
+static AdRow g_ad[1200];
+static int g_nad, g_ad_oldest, g_ad_full; /* oldest day read; 1 = there were more messages than we read */
+static int g_adview, g_adrange = 1, g_adhov = -1;
+static int g_adn[AD_DAYS][AD_NV + 1], g_adnv;
+static char g_adver[AD_NV][16];
+static RECT g_hladopt, g_adr[3], g_adplot;
+static const int AD_RANGE[3] = {14, 30, 90};
+static int ad_daynum(const char *iso) { /* "2027-01-31" -> days since 1970 */
+    int y = 0, m = 0, d = 0;
+    if (sscanf(iso, "%d-%d-%d", &y, &m, &d) != 3) return 0;
+    y -= m <= 2;
+    int era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+static void ad_date(int day, wchar_t *out) { /* "Jan 31" */
+    static const wchar_t *MO[] = {L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun", L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
+    ULONGLONG u = ((ULONGLONG)day * 86400 + 11644473600ULL) * 10000000ULL;
+    FILETIME ft = {(DWORD)u, (DWORD)(u >> 32)};
+    SYSTEMTIME st;
+    FileTimeToSystemTime(&ft, &st);
+    wsprintfW(out, L"%s %d", MO[clampi(st.wMonth, 1, 12) - 1], st.wDay);
+}
+static int ad_today(void) { return (int)(unix_now() / 86400); }
+static void ad_add(const char *ver, const char *pc, const char *date) { /* messages come newest first */
+    if (g_nad >= 1200 || !pc[0] || !date[0]) return;
+    AdRow *r = &g_ad[g_nad];
+    r->day = ad_daynum(date);
+    lstrcpynA(r->ver, ver, 16);
+    lstrcpynA(r->id, pc, 9);
+    r->pc = g_nad;
+    for (int i = 0; i < g_nad; i++) if (!strcmp(g_ad[i].id, r->id)) { r->pc = i; break; }
+    g_nad++;
+}
+static void ad_build(void) {
+    memset(g_adn, 0, sizeof(g_adn));
+    g_adnv = 0;
+    for (int i = 0; i < g_nad; i++) { /* the newest versions, newest first */
+        int k, at = g_adnv;
+        for (k = 0; k < g_adnv; k++) { int c = ver_cmp_s(g_ad[i].ver, g_adver[k]); if (!c) break; if (c > 0) { at = k; k = g_adnv + 1; break; } }
+        if (k < g_adnv || at >= AD_NV) continue;
+        int n = g_adnv < AD_NV ? g_adnv : AD_NV - 1;
+        memmove(g_adver[at + 1], g_adver[at], (size_t)(n - at) * 16);
+        strcpy(g_adver[at], g_ad[i].ver);
+        if (g_adnv < AD_NV) g_adnv++;
+    }
+    for (int i = 0; i < g_nad; i++) {
+        g_ad[i].v = AD_NV;
+        for (int k = 0; k < g_adnv; k++) if (!strcmp(g_ad[i].ver, g_adver[k])) g_ad[i].v = k;
+    }
+    static unsigned char seen[1200];
+    for (int d = 0, today = ad_today(); d < AD_DAYS; d++) { /* d days ago */
+        memset(seen, 0, sizeof(seen));
+        for (int i = 0; i < g_nad; i++) {
+            int age = today - d - g_ad[i].day;
+            if (age < 0 || age >= AD_ACTIVE || seen[g_ad[i].pc]) continue;
+            seen[g_ad[i].pc] = 1;
+            g_adn[d][g_ad[i].v]++;
+        }
+    }
+}
+static int ad_total(int d) { int t = 0; for (int v = 0; v <= AD_NV; v++) t += g_adn[d][v]; return t; }
+static COLORREF ad_color(int v) { /* checked for color blindness on dark and light */
+    static const COLORREF DK[AD_NV + 1] = {RGB(0x33, 0x8c, 0xed), RGB(0xe7, 0x66, 0x24), RGB(0x00, 0xa8, 0x88), RGB(0xd2, 0x8e, 0x05), RGB(0xe2, 0x4d, 0x8b), RGB(0x78, 0x7a, 0x84)};
+    static const COLORREF LT[AD_NV + 1] = {RGB(0x25, 0x7d, 0xe0), RGB(0xf4, 0x72, 0x30), RGB(0x00, 0xb8, 0x94), RGB(0xf2, 0xa6, 0x00), RGB(0xee, 0x7f, 0xac), RGB(0x9a, 0x9c, 0xa6)};
+    return theme_is_light() ? LT[v] : DK[v];
+}
+static void rd_fill(HDC dc, int x0, int y0, int x1, int y1, COLORREF c) { RECT r = {x0, y0, x1, y1}; HBRUSH b = CreateSolidBrush(c); FillRect(dc, &r, b); DeleteObject(b); }
+static void ad_paint(HDC dc, int pad, int w, int bottom) {
+    int days = AD_RANGE[g_adrange], today = ad_today(), y = dpx(92), tot = ad_total(0), mx = 0;
+    wchar_t t[240], dt[24];
+    rd_text(dc, pad, y, g_adr[0].left - dpx(10), y + dpx(24), L"Players on each version", F_BOLD, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for (int k = 0; k < 3; k++) { /* range */
+        int sel = k == g_adrange;
+        rd_rrect(dc, &g_adr[k], dpx(12), sel ? C_ACCENT : g_hlhov == HL_ADR + k ? C_HOVER : C_CARD, sel ? C_ACCENT : C_BORDER);
+        wsprintfW(t, L"%d days", AD_RANGE[k]);
+        rd_text(dc, g_adr[k].left, g_adr[k].top, g_adr[k].right, g_adr[k].bottom, t, F_SMALL, sel ? C_ONACC : C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += dpx(26);
+    if (tot && g_adnv && g_adn[0][0]) wsprintfW(t, L"%d%% are on v%S (%d of %d players who share usage stats)", (g_adn[0][0] * 100 + tot / 2) / tot, g_adver[0], g_adn[0][0], tot);
+    else if (tot) wsprintfW(t, L"%d players who share usage stats", tot);
+    else wcscpy(t, L"No usage stats in the last 14 days.");
+    rd_text(dc, pad, y, w - pad, y + dpx(20), t, F_SMALL, C_MUTED, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    int px0 = pad + dpx(34), px1 = w - pad, py0 = y + dpx(44), py1 = py0 + dpx(250);
+    SetRect(&g_adplot, px0, py0, px1, py1);
+    for (int d = 0; d < days; d++) { int n = ad_total(d); if (n > mx) mx = n; }
+    if (!mx) {
+        rd_text(dc, pad, py0 + dpx(80), w - pad, py0 + dpx(140), L"Nothing to show yet. Players show up here once they turn on \"Share anonymous usage stats\" (Settings > General).", F_SMALL, C_MUTED, DT_CENTER | DT_WORDBREAK);
+        return;
+    }
+    static const int STEP[] = {1, 2, 5, 10, 20, 50, 100, 200, 500, 1000};
+    int st = 0;
+    while (st < 9 && STEP[st] * 5 < mx) st++;
+    int top = (mx + STEP[st] - 1) / STEP[st] * STEP[st];
+    for (int v = 0; v <= top; v += STEP[st]) { /* quiet grid lines and whole numbers */
+        int gy = py1 - (int)((long long)(py1 - py0) * v / top);
+        rd_fill(dc, px0, gy, px1, gy + 1, v ? lerpc(C_BORDER, C_BG, 0.35f) : C_BORDER);
+        wsprintfW(t, L"%d", v);
+        rd_text(dc, pad, gy - dpx(9), px0 - dpx(8), gy + dpx(9), t, F_SMALL, C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    float sw = (float)(px1 - px0) / days;
+    int gap = sw > dpx(8) ? dpx(3) : 2;
+    if (g_adhov >= 0 && g_adhov < days) { int x = px0 + (int)((days - 1 - g_adhov) * sw); rd_fill(dc, x, py0, x + (int)(sw + 0.5f), py1, lerpc(C_BG, C_TEXT, 0.07f)); }
+    for (int d = 0; d < days; d++) { /* one stacked bar a day, today at the right; the newest version at the bottom */
+        int x0 = px0 + (int)((days - 1 - d) * sw) + gap / 2, x1 = px0 + (int)((days - d) * sw) - (gap - gap / 2), acc = 0;
+        if (x1 <= x0) x1 = x0 + 1;
+        for (int v = 0; v <= AD_NV; v++) {
+            if (!g_adn[d][v]) continue;
+            int b = py1 - (int)((long long)(py1 - py0) * acc / top) - (acc ? 2 : 0), a;
+            acc += g_adn[d][v];
+            a = py1 - (int)((long long)(py1 - py0) * acc / top);
+            if (a >= b) a = b - 1;
+            rd_fill(dc, x0, a, x1, b, ad_color(v));
+        }
+    }
+    int every = days == 14 ? 2 : days == 30 ? 5 : 15;
+    for (int d = 0; d < days; d += every) { /* dates under it */
+        int cx = px0 + (int)((days - 1 - d + 0.5f) * sw);
+        if (cx - dpx(26) < px0 - dpx(20)) break;
+        if (d) ad_date(today - d, dt); else wcscpy(dt, L"Today");
+        rd_text(dc, d ? cx - dpx(30) : px1 - dpx(60), py1 + dpx(6), d ? cx + dpx(30) : px1, py1 + dpx(24), dt, F_SMALL, C_DIM, (d ? DT_CENTER : DT_RIGHT) | DT_SINGLELINE);
+    }
+    /* the numbers: a table that is also the key to the colors */
+    int dd = g_adhov >= 0 && g_adhov < days ? g_adhov : 0, t0 = ad_total(dd), ty = py1 + dpx(40), cx1 = pad + dpx(190), cx2 = pad + dpx(300), cx3 = pad + dpx(450);
+    if (dd) ad_date(today - dd, dt); else wcscpy(dt, L"Today");
+    rd_text(dc, pad + dpx(26), ty, cx1, ty + dpx(20), L"Version", F_SMALL, C_DIM, DT_LEFT | DT_SINGLELINE);
+    wsprintfW(t, L"Players, %s", dd ? dt : L"today");
+    rd_text(dc, cx1 - dpx(20), ty, cx2, ty + dpx(20), t, F_SMALL, C_DIM, DT_RIGHT | DT_SINGLELINE);
+    rd_text(dc, cx2, ty, cx3 - dpx(50), ty + dpx(20), L"Share", F_SMALL, C_DIM, DT_RIGHT | DT_SINGLELINE);
+    rd_text(dc, cx3 - dpx(40), ty, w - pad - dpx(10), ty + dpx(20), L"Compared with a week before", F_SMALL, C_DIM, DT_RIGHT | DT_SINGLELINE);
+    ty += dpx(22);
+    for (int v = 0; v <= AD_NV && ty + dpx(26) < bottom; v++) {
+        int any = 0;
+        for (int d = 0; d < days; d++) any |= g_adn[d][v];
+        if (!any) continue;
+        int n = g_adn[dd][v], ch = dd + 7 < AD_DAYS ? n - g_adn[dd + 7][v] : 0;
+        rd_fill(dc, pad, ty - 1, w - pad, ty, lerpc(C_BORDER, C_BG, 0.5f));
+        rd_fill(dc, pad + dpx(6), ty + dpx(7), pad + dpx(17), ty + dpx(18), ad_color(v));
+        if (v < AD_NV) wsprintfW(t, L"v%S", g_adver[v]); else wcscpy(t, L"Older");
+        rd_text(dc, pad + dpx(26), ty, cx1, ty + dpx(25), t, F_BOLD, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        wsprintfW(t, L"%d", n);
+        rd_text(dc, cx1 - dpx(20), ty, cx2, ty + dpx(25), t, F_SMALL, n ? C_TEXT : C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        wsprintfW(t, L"%d%%", t0 ? (n * 100 + t0 / 2) / t0 : 0);
+        rd_text(dc, cx2, ty, cx3 - dpx(50), ty + dpx(25), t, F_SMALL, n ? C_TEXT : C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        if (ch) wsprintfW(t, ch > 0 ? L"+%d" : L"\x2212%d", abs(ch)); else wcscpy(t, L"same");
+        rd_text(dc, cx3 - dpx(40), ty, w - pad - dpx(10), ty + dpx(25), t, F_SMALL, ch ? C_TEXT : C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        ty += dpx(26);
+    }
+}
 /* One page of messages (channel or a crash thread) into the counts. Returns how many messages it had. */
 static int hl_parse(const char *js, char *last_id, int in_thread) {
     int depth = 0, instr = 0, got = 0;
@@ -10040,6 +11143,7 @@ static int hl_parse(const char *js, char *last_id, int in_thread) {
             jstr(jkey(start, e, "content"), content, sizeof(content));
             jstr(jkey(start, e, "timestamp"), date, sizeof(date));
             date[10] = 0;
+            if (!in_thread && date[0]) g_ad_oldest = ad_daynum(date); /* the last one read is the oldest */
             const char *em = jkey(start, e, "embeds");
             if (em) { jstr(jkey(em, e, "description"), desc, sizeof(desc)); const char *ft = jkey(em, e, "footer"); if (ft) jstr(jkey(ft, e, "text"), foot, sizeof(foot)); }
             got++;
@@ -10054,6 +11158,7 @@ static int hl_parse(const char *js, char *last_id, int in_thread) {
             else if (strstr(content, "**Problem report**")) kind = 3;
             else if (strstr(content, "Tester: looks good")) kind = 5;
             else if (strstr(content, "**Usage**")) kind = 6;
+            else if (strstr(content, "**Feedback**")) kind = 7;
             if (kind < 0) continue;
             /* which version: the first " v1.2.3" */
             char ver[16] = "";
@@ -10080,7 +11185,18 @@ static int hl_parse(const char *js, char *last_id, int in_thread) {
                 key[8] = 0;
             }
             hv_add(ver, kind, pc, rw, date, key);
+            if (kind == 6 && !in_thread) ad_add(ver, pc, date);
             if (key[0] && rw[0]) cg_add(key, rw, ver, pc, in_thread ? NULL : mid);
+            if (kind == 7) /* feedback: good or needs work, and the newest comment (messages come newest first) */
+                for (int k = 0; k < g_nhv; k++)
+                    if (!strcmp(g_hver[k].ver, ver)) {
+                        if (strstr(content, " Good")) g_hver[k].fb_good++;
+                        if (!g_hver[k].fb_last[0]) {
+                            char cm[300] = "";
+                            grab_after(content, ": \"", "\"", cm, sizeof(cm));
+                            if (cm[0]) MultiByteToWideChar(CP_UTF8, 0, cm, -1, g_hver[k].fb_last, 90);
+                        }
+                    }
             if (kind == 6) { /* usage line: "start 0.4 s" */
                 const char *q = strstr(content, "start ");
                 int a = 0, b = 0;
@@ -10124,6 +11240,7 @@ static int health_load(void) {
     wchar_t hdr[400];
     g_nhv = 0;
     g_hlth_msgs = 0;
+    g_nad = g_ad_oldest = g_ad_full = 0;
     g_ncg = 0;
     g_hlnote[0] = 0;
     if (!bot_header(hdr, chan)) { g_hlsetup = 1; wcscpy(g_hlstatus, L"Connect a Discord bot that can read your bug-report channel (one-time setup)."); return 0; }
@@ -10148,7 +11265,9 @@ static int health_load(void) {
         free(js);
         js = NULL;
         if (got < 100) break;
+        if (page == 9) g_ad_full = 1;
     }
+    ad_build();
     {   /* the server, for "Open in Discord" links */
         wchar_t url[300];
         wsprintfW(url, L"%S/channels/%S", discord_api(), chan);
@@ -10593,7 +11712,7 @@ static void hl_paint(HWND h) {
     rd_text(dc, pad, dpx(54), g_hlsetup ? w - pad : g_hlap.left - dpx(10), dpx(76), g_hlstatus, F_SMALL, C_MUTED, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (!g_hlsetup) { /* auto-pause on/off */
         int on = autopause_on();
-        rd_text(dc, g_hlap.left, g_hlap.top, g_hlap.right, g_hlap.bottom, on ? L"Auto-pause bad releases: on" : L"Auto-pause bad releases: off",
+        rd_text(dc, g_hlap.left - dpx(20), g_hlap.top, g_hlap.right + dpx(3), g_hlap.bottom, on ? L"Auto-pause bad releases: on" : L"Auto-pause bad releases: off",
                 F_SMALL, g_hlhov == HL_AP ? C_TEXT : on ? C_ACCLT : C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
     if (g_hlsetup) {
@@ -10629,6 +11748,16 @@ static void hl_paint(HWND h) {
         rd_text(dc, g_hlchange.left, g_hlchange.top, g_hlchange.right, g_hlchange.bottom, L"Change bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         rd_rrect(dc, &g_hltest2, dpx(16), g_hlhov == HL_TEST ? C_HOVER : C_CARD, C_BORDER);
         rd_text(dc, g_hltest2.left, g_hltest2.top, g_hltest2.right, g_hltest2.bottom, L"Test again", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (g_adview) {
+        ad_paint(dc, pad, w, cr.bottom - dpx(110));
+        wchar_t cap[300], dt[24];
+        wcscpy(cap, L"Counts only players who share usage stats (it's off until they turn it on), for 14 days after their last line. Point at a bar to see that day.");
+        if (g_ad_full && ad_today() - g_ad_oldest < AD_RANGE[g_adrange]) { ad_date(g_ad_oldest, dt); wsprintfW(cap + lstrlenW(cap), L" The newest 1,000 messages go back to %s, so days before that are missing.", dt); }
+        rd_text(dc, pad, cr.bottom - dpx(98), w - pad, cr.bottom - dpx(62), cap, F_SMALL, C_DIM, DT_LEFT | DT_WORDBREAK);
+        rd_rrect(dc, &g_hlrefresh, dpx(16), g_hlhov == HL_REFRESH ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hlrefresh.left, g_hlrefresh.top, g_hlrefresh.right, g_hlrefresh.bottom, L"Back", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hlchange, dpx(16), g_hlhov == HL_CHANGE ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hlchange.left, g_hlchange.top, g_hlchange.right, g_hlchange.bottom, L"Refresh", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
         /* header */
         static const wchar_t *COLS[] = {L"Players", L"Crashes", L"Errors", L"Undone", L"Reports", L"Roblox", L"Tester OK", L"Startup"};
@@ -10689,6 +11818,13 @@ static void hl_paint(HWND h) {
             else if (warn) wcscpy(line, L"A few problems, see the reports in Discord.");
             else if (hv->st_max > 5000) wsprintfW(line, L"Starting up is slow on some PCs (up to %d.%d s).", hv->st_max / 1000, hv->st_max % 1000 / 100);
             else wcscpy(line, hv->npc[6] || hv->n[5] ? L"Looks healthy." : L"No crashes or reports.");
+            if (hv->n[7]) { /* what players said */
+                wchar_t fb[200];
+                if (hv->fb_last[0]) _snwprintf(fb, 200, L"  \x2022  Feedback: %d good, %d needs work, latest: \"%s\"", hv->fb_good, hv->n[7] - hv->fb_good, hv->fb_last);
+                else _snwprintf(fb, 200, L"  \x2022  Feedback: %d good, %d needs work", hv->fb_good, hv->n[7] - hv->fb_good);
+                fb[199] = 0;
+                if (wcslen(line) + wcslen(fb) < 299) wcscat(line, fb);
+            }
             rd_text(dc, rr.left + dpx(26), rr.top + dpx(30), rr.right - dpx(12), rr.bottom - dpx(6), line, F_SMALL, lc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += dpx(64);
@@ -10704,6 +11840,8 @@ static void hl_paint(HWND h) {
         rd_text(dc, g_hlchange.left, g_hlchange.top, g_hlchange.right, g_hlchange.bottom, L"Change bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         rd_rrect(dc, &g_hltest2, dpx(16), g_hlhov == HL_TEST ? C_HOVER : C_CARD, C_BORDER);
         rd_text(dc, g_hltest2.left, g_hltest2.top, g_hltest2.right, g_hltest2.bottom, L"Test bot", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rd_rrect(dc, &g_hladopt, dpx(16), g_hlhov == HL_ADOPT ? C_HOVER : C_CARD, C_BORDER);
+        rd_text(dc, g_hladopt.left, g_hladopt.top, g_hladopt.right, g_hladopt.bottom, L"Adoption", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     rd_rrect(dc, &g_hlclose, dpx(16), g_hlhov == HL_CLOSE ? C_HOVER : C_CARD, C_BORDER);
     rd_text(dc, g_hlclose.left, g_hlclose.top, g_hlclose.right, g_hlclose.bottom, L"Close", F_BOLD, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -10719,9 +11857,14 @@ static int hl_hit(int x, int y) {
     if (PtInRect(&g_hlclose, p)) return HL_CLOSE;
     if (g_hlsetup && PtInRect(&g_hlsave, p)) return HL_SAVE;
     if (g_hlsetup && PtInRect(&g_hltest, p)) return HL_TEST;
-    if (!g_hlsetup && PtInRect(&g_hltest2, p)) return HL_TEST;
+    if (!g_hlsetup && !g_htview && g_adview) { /* the adoption chart */
+        for (int k = 0; k < 3; k++) if (PtInRect(&g_adr[k], p)) return HL_ADR + k;
+        if (PtInRect(&g_adplot, p)) return HL_PLOT;
+    }
+    if (!g_hlsetup && !g_htview && !g_adview && PtInRect(&g_hladopt, p)) return HL_ADOPT;
+    if (!g_hlsetup && !(g_adview && !g_htview) && PtInRect(&g_hltest2, p)) return HL_TEST;
     if (!g_hlsetup && PtInRect(&g_hlap, p)) return HL_AP;
-    if (!g_hlsetup && !g_htview)
+    if (!g_hlsetup && !g_htview && !g_adview)
         for (int i = 0; i < NHV; i++) if (g_hlrowkey[i][0] && PtInRect(&g_hlrow[i], p)) return HL_ROW + i;
     if (!g_hlsetup && PtInRect(&g_hlrefresh, p)) return HL_REFRESH;
     if (!g_hlsetup && PtInRect(&g_hlchange, p)) return HL_CHANGE;
@@ -10766,15 +11909,24 @@ static LRESULT CALLBACK hl_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         int hv = hl_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (hv != g_hlhov) { g_hlhov = hv; InvalidateRect(h, NULL, FALSE); }
+        int ah = -1;
+        if (hv == HL_PLOT) { /* which day's bar */
+            int days = AD_RANGE[g_adrange];
+            ah = clampi(days - 1 - (int)((long long)(GET_X_LPARAM(lp) - g_adplot.left) * days / (g_adplot.right - g_adplot.left)), 0, days - 1);
+        }
+        if (hv != g_hlhov || ah != g_adhov) { g_hlhov = hv; g_adhov = ah; InvalidateRect(h, NULL, FALSE); }
         TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
         TrackMouseEvent(&t);
         return 0;
     }
-    case WM_MOUSELEAVE: if (g_hlhov != -1) { g_hlhov = -1; InvalidateRect(h, NULL, FALSE); } return 0;
+    case WM_MOUSELEAVE: if (g_hlhov != -1 || g_adhov != -1) { g_hlhov = g_adhov = -1; InvalidateRect(h, NULL, FALSE); } return 0;
     case WM_LBUTTONDOWN: {
         int k = hl_hit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (k == HL_CLOSE) DestroyWindow(h);
+        else if (k == HL_ADOPT) { g_adview = 1; g_adhov = -1; InvalidateRect(h, NULL, FALSE); }
+        else if (k >= HL_ADR && k < HL_ADR + 3) { g_adrange = k - HL_ADR; g_adhov = -1; InvalidateRect(h, NULL, FALSE); }
+        else if (k == HL_REFRESH && g_adview && !g_htview) { g_adview = 0; InvalidateRect(h, NULL, FALSE); } /* Back */
+        else if (k == HL_CHANGE && g_adview && !g_htview) hl_reload(); /* Refresh */
         else if (k == HL_REFRESH) { g_htview = 0; hl_reload(); }
         else if (k == HL_AP) {
             int on = !autopause_on();
@@ -10858,6 +12010,9 @@ static void health_dialog(void) {
     SetRect(&g_hlrefresh, pad, hh - dpx(56), pad + dpx(110), hh - dpx(18));
     SetRect(&g_hlchange, pad + dpx(120), hh - dpx(56), pad + dpx(250), hh - dpx(18));
     SetRect(&g_hltest2, pad + dpx(260), hh - dpx(56), pad + dpx(380), hh - dpx(18));
+    SetRect(&g_hladopt, pad + dpx(390), hh - dpx(56), pad + dpx(490), hh - dpx(18));
+    for (int k = 0; k < 3; k++) SetRect(&g_adr[k], w - pad - dpx(78) * (3 - k) + dpx(6), dpx(90), w - pad - dpx(78) * (2 - k), dpx(118));
+    g_adview = 0;
     SetRect(&g_hlap, w - pad - dpx(220), dpx(54), w - pad, dpx(76));
     SetRect(&g_hltest, w - pad - dpx(290), dpx(470), w - pad - dpx(170), dpx(508));
     RECT wa;
@@ -11000,6 +12155,16 @@ static int publisher_main(void) {
             { wchar_t q2[8]; if (GetEnvironmentVariableW(L"CH_NWHEN", q2, 8)) g_nwhen = unix_now() + _wtoi(q2) * 3600; if (GetEnvironmentVariableW(L"CH_NEXP", q2, 8)) g_nexp_days = _wtoi(q2); }
             testers_save();
             log_info(L"test testers save: %s", g_tstatus);
+            { wchar_t q2[8];
+              if (GetEnvironmentVariableW(L"CH_NEDIT", q2, 8)) { /* load the scheduled one back */
+                  SetWindowTextW(g_tedit, L""); g_nwhen = 0; g_nexp_days = 0;
+                  int ok = news_sched_load();
+                  wchar_t tb[400] = L"";
+                  GetWindowTextW(g_tedit, tb, 400);
+                  for (wchar_t *q = tb; *q; q++) if (*q == L'\n' || *q == L'\r') *q = L'|';
+                  log_info(L"test nedit: ok=%d in=%d min exp=%d text=%s", ok, (int)((g_nwhen - unix_now()) / 60), g_nexp_days, tb);
+              }
+              if (GetEnvironmentVariableW(L"CH_PICK", q2, 8)) { long long t = pick_time(g_tdlg); log_info(L"test pick: %d (in %d min)", (int)t, t ? (int)((t - unix_now()) / 60) : 0); } }
             { wchar_t q2[8]; if (GetEnvironmentVariableW(L"CH_TWAIT", q2, 8)) { MSG m; DWORD t0 = GetTickCount(); InvalidateRect(g_tdlg, NULL, FALSE);
               while (GetTickCount() - t0 < (DWORD)_wtoi(q2) * 1000) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(30); } } }
             return 0;
@@ -11029,12 +12194,12 @@ static void card_hide(void);
 #define UI_HEAD 52 /* top bar: menu, back / forward, page pills, window buttons */
 #define UI_FOOT 40 /* status bar at the bottom */
 /* the four pages in the top bar, and the tabs under each one */
-#define NTABS_ 12
-static const int GROUP_OF[NTABS_] = {0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 4, 1}; /* 4: Updates, opened from the bottom bar (no pill) */
+#define NTABS_ 13
+static const int GROUP_OF[NTABS_] = {0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 4, 1, 1}; /* 4: Updates, opened from the bottom bar (no pill) */
 static int g_group_last[5] = {0, 4, 5, 8, 10};
 static const wchar_t *GROUP_NAMES[4] = {L"Crosshair", L"Themes", L"Profiles", L"Settings"};
 static const wchar_t *SUB_NAMES[NTABS_] = {L"Shape", L"Color", L"Size & Look", L"Effects", L"Themes", L"Profiles",
-                                           L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel"};
+                                           L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel", L"My theme"};
 static int g_side;                 /* right panel: 0 = preview + profiles, 1 = news */
 static int g_tabhist[16], g_ntabhist, g_tabfwd[16], g_ntabfwd, g_hist_nav; /* back / forward between tabs */
 static RECT g_pill_r[4], g_done_r; /* for the tour's spotlight */
@@ -11085,20 +12250,20 @@ static void slide_to(Slide *s, float x, float w, int snap) {
         g_anim_until = s->t0 + 240;
     }
 }
-enum { TAB_CROSSHAIR, TAB_COLOR, TAB_LOOK, TAB_FX, TAB_THEME, TAB_PROFILES, TAB_KEYS, TAB_PERF, TAB_GENERAL, TAB_UPDATES, TAB_DOWNLOADS, TAB_PANEL, NTABS };
+enum { TAB_CROSSHAIR, TAB_COLOR, TAB_LOOK, TAB_FX, TAB_THEME, TAB_PROFILES, TAB_KEYS, TAB_PERF, TAB_GENERAL, TAB_UPDATES, TAB_DOWNLOADS, TAB_PANEL, TAB_MYTHEME, NTABS };
 static const wchar_t *TAB_NAMES[NTABS] = {L"Crosshair", L"Color", L"Size & Look", L"Effects", L"Themes", L"Profiles",
-                                          L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel"};
+                                          L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel", L"My theme"};
 typedef char tabs_match[NTABS == NTABS_ ? 1 : -1]; /* the page tables above list every tab */
-static const wchar_t *TAB_SHORT[NTABS] = {L"Crosshair", L"Color", L"Look", L"Effects", L"Themes", L"Profiles", L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel"};
+static const wchar_t *TAB_SHORT[NTABS] = {L"Crosshair", L"Color", L"Look", L"Effects", L"Themes", L"Profiles", L"Keybinds", L"FPS Boost", L"General", L"About", L"Updates", L"Panel", L"My theme"};
 enum { H_NONE, H_CLOSE, H_TAB, H_STYLE, H_COLOR, H_PICK, H_SLIDER, H_TOGGLE, H_COVER, H_COVERCOL,
-       H_KEY, H_KEYCLEAR, H_KRESET, H_MODE, H_BUTTON, H_KFKEY, H_DONE, H_FXSEG, H_SPEED, H_PREVIEW, H_MOTION, H_GRADCOL, H_GRADDIR,
+       H_KEY, H_KEYCLEAR, H_KRESET, H_MODE, H_BUTTON, H_KFKEY, H_DONE, H_FXSEG, H_SPEED, H_PREVIEW, H_MOTION, H_GRADCOL, H_GRADDIR, H_SPINDIR, H_BREATHE, H_SPIN, H_ACH, H_ACCSPEED, H_TWOTONE, H_GRADSTYLE, H_XSHIFT, H_RAINBOW, H_L2DIR, H_FAV, H_PCARD, H_PMENU, H_TPIC,
        H_PLOAD, H_PSAVE, H_THEME, H_THPICK, H_SPLASHPREV, H_CRIMINTRO, H_MUSIC, H_FPS, H_BOOST, H_PERFBTN, H_SIZE, H_ONLYRBX, H_NEWSX, H_RCODE, H_RCODEX, H_SEARCH, H_SEARCHRES, H_TOURNEXT, H_TOURSKIP, H_TOURBLOCK, H_NUDGE, H_LAYERSEL, H_SAFE, H_CB, H_THEMEPAGE,
        H_GROUP, H_HIST, H_SIDE, H_AVATAR, H_APPMENU, H_BELL, H_FOOT,
        H_POPBG, H_RECENT, H_NOTE, H_PREVBG, H_UPDWHEN, H_ROLLBACK,
        H_ACCENT, H_PSIZE, H_SETUP, H_SETUPBG, H_HELP, H_HELPSPOT, H_HELPBG,
        H_TIPX, H_CWHEEL, H_SWATCH, H_SWDEL, H_HEXEDIT, H_TEDIT, H_EYEDROP, H_TIPSHOW, H_TILES, H_MATCH, H_CLIPUSE, H_FB, H_PIN, H_MINI, H_MINIBTN };
-enum { SL_SIZE, SL_THICK, SL_OPAC };
-enum { T_OUTLINE, T_HIDECUR, T_SPLASH, T_SHOW, T_OPENSTART, T_GLOW, T_CLICK, T_GPU, T_REPORTS, T_AUTOUPD, T_NOCAP, T_AUTOSTART, T_STATS, T_TBUILDS, T_AUTOCON, T_MENUHIDE, T_COMPACT, T_CALM, T_PEEK, T_POSON };
+enum { SL_SIZE, SL_THICK, SL_OPAC, SL_TBLUR, SL_TSTR, NSLIDERS };
+enum { T_OUTLINE, T_HIDECUR, T_SPLASH, T_SHOW, T_OPENSTART, T_GLOW, T_CLICK, T_GPU, T_REPORTS, T_AUTOUPD, T_NOCAP, T_AUTOSTART, T_STATS, T_TBUILDS, T_AUTOCON, T_MENUHIDE, T_COMPACT, T_CALM, T_PEEK, T_POSON, T_ACCPER, T_SEASON };
 enum { B_SHOWKEYS, B_RBX, B_EXIT, B_REPORT, B_UPDATE, B_UNINSTALL, B_COPYCODE, B_PASTECODE, B_TESTOK, B_TESTBAD, B_DEBUG, B_EXPORT, B_IMPORT, B_INVITE, B_CENTER, B_SETUP, B_HELPMODE, B_RESTORE, B_RESETSIZE };
 
 typedef struct { RECT r; int kind, val; } Hit;
@@ -11148,6 +12313,10 @@ static void kf_move(int dir) { /* next / previous control, top to bottom, left t
 }
 static int g_drag = -1;              /* slider being dragged */
 static int g_edit_l2; /* Crosshair / Color / Look tabs are editing the second layer */
+static int g_plist_top, g_plist_max;         /* the profile list in the side panel, when it doesn't all fit */
+static wchar_t g_flash_title[64];            /* the setting search took you to: it glows for a moment */
+static int g_seek_row, g_seek_y0, g_seek_y1; /* a search result further down its page: scroll to it */
+static int g_pgs[16], g_pgs_max, g_page_end; /* pages taller than the window scroll: where each one is, how far it can go, its bottom */
 static int g_tab, g_kscroll, g_kscroll_max, g_tracking, g_uscroll, g_uscroll_max;
 
 /* ---- hover tips: rows drawn this frame, and the one the mouse rests on ---- */
@@ -11158,7 +12327,9 @@ static wchar_t g_tip_hover[64];
 static POINT g_tip_pt;
 static void tip_row(int x0, int y0, int x1, int y1, const wchar_t *title) {
     if (g_nrows >= 48 || !title) return;
-    SetRect(&g_rows[g_nrows].r, x0, y0, x1, y1);
+    RECT r = {x0, y0, x1, y1};
+    if (g_seek_row && !wcscmp(title, g_flash_title)) { g_seek_y0 = y0; g_seek_y1 = y1; g_seek_row = 2; }
+    if (!IntersectRect(&g_rows[g_nrows].r, &r, &g_clip)) return;
     lstrcpynW(g_rows[g_nrows].title, title, 64);
     g_nrows++;
 }
@@ -11172,9 +12343,11 @@ static const Tip TIPS[] = {
     {L"Theme hopper", L"Achievement: try 5 different themes."}, {L"Sharp eye", L"Achievement: pick a color from your screen."},
     {L"Sharer", L"Achievement: copy your crosshair code."}, {L"Regular", L"Achievement: use the app on 7 different days."},
     {L"Night owl", L"Achievement: open the panel between midnight and 4 AM."}, {L"Critic", L"Achievement: send feedback on a version."},
-    {L"Mini mode", L"Swaps the panel for a small window that stays on top: preview, next / previous crosshair, on / off and your profiles. It doesn't take focus from your game."},
+    {L"Mini mode", L"Swaps the panel for a small window that stays on top: preview, next / previous crosshair, size, color, on / off and your profiles. It doesn't take focus from your game, fades when your mouse is away, and comes back next time if you leave it open. You can give it a key in Keybinds."},
     {L"Motion", L"Breathe makes the crosshair gently grow and shrink; Spin slowly turns it. Works with any color effect, and Effect speed sets how fast."},
     {L"Gradient", L"Blends your crosshair's color into a second one: Across goes left to right, From center goes from the middle out."},
+    {L"Two-tone", L"Two colors in one crosshair: split left and right, or one color inside and another outside. Click one to use it."},
+    {L"Two-tone split", L"Switch between left / right and inside / outside for two-tone colors."},
     {L"Match theme", L"Sets the crosshair to your theme's color, or its second color. Handy after switching themes."},
     {L"Color code", L"Click it to type a code like #FF0080 (or paste one with Ctrl+V), then press Enter."},
     {L"Pick from screen", L"Hides the panel so you can click any color on your screen, like a wall in your game. Arrow keys move one pixel, Esc cancels."},
@@ -11200,7 +12373,12 @@ static const Tip TIPS[] = {
     {L"Roblox FPS cap", L"Roblox normally stops at 60 FPS. Pick your monitor's refresh rate (or higher) for smoother gameplay."},
     {L"Performance boost", L"Lowers graphics settings Roblox allows you to change, for more FPS. Off keeps Roblox's normal graphics."},
     {L"Share your crosshair", L"Copy gives you a short code for your exact crosshair. Send it to a friend; they click Paste code to get it."},
-    {L"Custom colors", L"Pick your own accent and background colors for the Custom theme."},
+    {L"Custom colors", L"The accent, second and background colors of My theme. Text turns dark or light by itself so it stays readable."},
+    {L"Background picture", L"Any picture from your PC, like a screenshot or wallpaper, behind the whole panel. The app keeps its own copy, and it never leaves your PC."},
+    {L"Blur", L"How soft the picture is. A little blur makes text easier to read."},
+    {L"Picture strength", L"How strongly the picture shows through. Lower mixes in more of your background color."},
+    {L"Seasonal themes", L"Puts Winter, Summer or Halloween on by itself when its time comes, and your own theme back afterwards. Pick another theme any time and it stays."},
+    {L"Favorites", L"Point at a crosshair and click its star to keep it here at the top. Click the star again to take it out."},
     {L"Loading screen", L"The short intro that plays when the app starts. It matches your theme."},
     {L"Loading music", L"Music that plays with the loading screen. Pick a file or turn it off."},
     {L"Fine-tune position", L"Leave it at 0 / 0 for the normal position. If a game's aim point sits a little off, + X moves the crosshair right and + Y moves it down."},
@@ -11237,7 +12415,7 @@ static const SearchItem SEARCH[] = {
     {TAB_CROSSHAIR, L"Layer 2", L"layer second stack combine two crosshairs dot circle"},
     {TAB_FX, L"Hide from recordings", L"obs stream record capture screenshot steelseries clip discord"},
     {TAB_THEME, L"Themes", L"theme skin dark light background art colors look daylight sunset forest terminal candy launcher"},
-    {TAB_THEME, L"Custom colors", L"custom theme accent background"},
+    {TAB_MYTHEME, L"Custom colors", L"my theme own custom accent second background color"},
     {TAB_THEME, L"Loading screen", L"intro splash startup animation"},
     {TAB_THEME, L"Loading music", L"music song sound audio intro"},
     {TAB_PROFILES, L"Profiles", L"save load slot preset"},
@@ -11262,7 +12440,16 @@ static const SearchItem SEARCH[] = {
     {TAB_UPDATES, L"What's changed", L"changelog notes history patch about"},
     {TAB_UPDATES, L"Settings backups", L"backup restore undo yesterday lost reset"},
     {TAB_UPDATES, L"Achievements", L"badges unlock trophies fun"},
-    {TAB_PANEL, L"Accent color", L"accent highlight color panel look"},
+    {TAB_PANEL, L"Accent color", L"accent highlight color panel look own custom match crosshair"},
+    {TAB_CROSSHAIR, L"Favorites", L"favorite favourite star top best crosshairs"},
+    {TAB_MYTHEME, L"Background picture", L"my theme own custom image photo wallpaper picture background"},
+    {TAB_MYTHEME, L"Blur", L"my theme picture blur soft"},
+    {TAB_MYTHEME, L"Picture strength", L"my theme picture strength opacity see-through dim"},
+    {TAB_THEME, L"Seasonal themes", L"season winter summer halloween christmas date automatic"},
+    {TAB_COLOR, L"Color-changing", L"color changing shift cycle fade rainbow sunset ocean aurora fire candy neon animated"},
+    {TAB_COLOR, L"Two-tone", L"two tone two-tone colors split half dual second color"},
+    {TAB_PANEL, L"Color-changing accent", L"rainbow accent shifting cycling animated changing colors sunset ocean aurora fire"},
+    {TAB_PANEL, L"An accent for each theme", L"accent per theme remember different"},
     {TAB_PANEL, L"Compact layout", L"compact density spacing small dense"},
     {TAB_PANEL, L"Reduce motion", L"motion animation calm still cpu"},
     {TAB_PANEL, L"Remember where the panel was", L"position window move snap center"},
@@ -11275,7 +12462,6 @@ static const SearchItem SEARCH[] = {
 #define NSEARCH ((int)(sizeof(SEARCH) / sizeof(SEARCH[0])))
 static wchar_t g_search[40];
 static int g_search_on, g_search_sel, g_sres[32], g_nsres, g_sres_top; /* < 1000 setting, 1000+ style, 2000+ theme, 3000+ profile, 4000+ command */
-static wchar_t g_flash_title[64]; /* the setting search took you to: it glows for a moment */
 static DWORD g_flash_t;
 static int icontains(const wchar_t *hay, const wchar_t *q) {
     int n = lstrlenW(q);
@@ -11369,8 +12555,8 @@ static void search_update(void) {
         if (sc2) { xc[nx] = 2000 + t; xs[nx++] = sc2; }
     }
     for (int pp = 0; pp < NPROF && nx < 96; pp++) {
-        wchar_t pn[24];
-        wsprintfW(pn, L"Profile %d", pp + 1);
+        wchar_t pn[32];
+        prof_label(pp, pn);
         int sc2 = g_prof[pp].saved && (icontains(pn, g_search) || icontains(STYLE_NAMES[g_prof[pp].style], g_search)) ? 2 : 0;
         if (sc2) { xc[nx] = 3000 + pp; xs[nx++] = sc2; }
     }
@@ -11383,7 +12569,7 @@ static void search_update(void) {
 /* ---- first-run tour ---- */
 static int g_tour;
 static wchar_t g_ui_status[300];
-static RECT g_slider_track[3];
+static RECT g_slider_track[NSLIDERS];
 static int g_ui_alpha;
 
 static void ui_redraw(void) { if (g_keydlg) InvalidateRect(g_keydlg, NULL, FALSE); }
@@ -11606,7 +12792,15 @@ static void draw_slider(int x0, int x1, int y, const wchar_t *label, const wchar
 }
 
 /* arrow keys on a picked slider: one step */
+static void tsl_set(int id, int pos) { /* My theme's sliders */
+    int *v = id == SL_TBLUR ? &g_cust_blur : &g_cust_str, nv = id == SL_TBLUR ? clampi(pos, 0, 10) : clampi(pos + 1, 1, 10);
+    if (*v == nv) return;
+    *v = nv;
+    save_settings();
+    ui_redraw();
+}
 static void slider_step(int id, int d) {
+    if (id >= SL_TBLUR) { g_sl_key_t = GetTickCount() | 1; tsl_set(id, (id == SL_TBLUR ? g_cust_blur : g_cust_str - 1) + d); return; }
     int count = id == SL_SIZE ? NSIZES : id == SL_THICK ? 6 : NOPAC, pos;
     if (id == SL_SIZE) pos = g_edit_l2 ? S.l2_size : S.size;
     else if (id == SL_THICK) pos = S.thick - 1;
@@ -11621,11 +12815,12 @@ static void slider_step(int id, int d) {
 }
 static void slider_set(int id, int x) {
     RECT *t = &g_slider_track[id];
-    int count = id == SL_SIZE ? NSIZES : id == SL_THICK ? 6 : NOPAC;
+    int count = id == SL_TBLUR ? 11 : id == SL_TSTR ? 10 : id == SL_SIZE ? NSIZES : id == SL_THICK ? 6 : NOPAC;
     int span = t->right - t->left;
     if (span < 1) span = 1;
     int pos = (int)floorf((float)(x - t->left) / span * (count - 1) + 0.5f);
     pos = clampi(pos, 0, count - 1);
+    if (id >= SL_TBLUR) { tsl_set(id, pos); return; }
     int changed = 0;
     if (id == SL_SIZE && g_edit_l2) { if (S.l2_size != pos) { S.l2_size = pos; changed = 1; } }
     else if (id == SL_SIZE) { if (S.size != pos) { S.size = pos; changed = 1; } }
@@ -11708,6 +12903,14 @@ static void nav_icon(int t, float cx, float cy, COLORREF c) {
         p_circle(cx, cy - 4 * s, 1.1f * s, 0, c, 1);
         p_line(cx, cy - 1 * s, cx, cy + 4.5f * s, w, c, 1);
         break;
+    case TAB_MYTHEME: /* a picture: frame, sun and hills */
+        p_rrect(cx - 9.5f * s, cy - 7.5f * s, cx + 9.5f * s, cy + 7.5f * s, 2.5f * s, w, c, 1);
+        p_circle(cx - 4.2f * s, cy - 2.6f * s, 1.7f * s, 0, c, 1);
+        p_line(cx - 8.5f * s, cy + 5.5f * s, cx - 2 * s, cy + 0.5f * s, w, c, 1);
+        p_line(cx - 2 * s, cy + 0.5f * s, cx + 1.5f * s, cy + 3.5f * s, w, c, 1);
+        p_line(cx + 1.5f * s, cy + 3.5f * s, cx + 5 * s, cy - 1 * s, w, c, 1);
+        p_line(cx + 5 * s, cy - 1 * s, cx + 9 * s, cy + 3.5f * s, w, c, 1);
+        break;
     case TAB_PANEL: /* a window with a side panel */
         p_rrect(cx - 9.5f * s, cy - 7.5f * s, cx + 9.5f * s, cy + 7.5f * s, 2.5f * s, w, c, 1);
         p_line(cx - 9.5f * s, cy - 3.5f * s, cx + 9.5f * s, cy - 3.5f * s, w, c, 1);
@@ -11728,8 +12931,6 @@ static void nav_icon(int t, float cx, float cy, COLORREF c) {
 static HFONT fit_font(HDC dc, const wchar_t *t, int spacing, int maxw, HFONT a, HFONT b, HFONT c);
 /* a font for t that fits maxw: a, else the smaller ones */
 static HFONT fitf(const wchar_t *t, int maxw, HFONT a, HFONT b, HFONT c) { return g_paint_dc ? fit_font(g_paint_dc, t, 0, maxw, a, b, c) : a; }
-static int shown_styles(void) { int n = 0; for (int i = 0; i < NSTYLES; i++) if (style_shown(i)) n++; return n; }
-#define NSTYLES_SHOWN_LAST shown_styles()
 /* Pinned settings: right-click a setting's name anywhere to put a shortcut to it on the Crosshair page. */
 #define NPINS 6
 static wchar_t g_pins[NPINS][48];
@@ -11778,6 +12979,23 @@ static void pin_go(int k) { /* jump to a pinned setting (like picking it in sear
     g_nsres = 1;
     search_go(0);
 }
+static int g_pin_drag = -1, g_pin_moved, g_pin_x0, g_pin_mx; /* dragging a pinned chip */
+static RECT g_pin_r[NPINS];
+static int pin_drop_index(void) { /* where the dragged chip would go: how many other chips are left of the mouse */
+    int t = 0;
+    for (int k = 0; k < g_npins; k++) if (k != g_pin_drag && (g_pin_r[k].left + g_pin_r[k].right) / 2 < g_pin_mx) t++;
+    return t;
+}
+static void pin_drop(void) {
+    int from = g_pin_drag, to = pin_drop_index();
+    if (from < 0 || from >= g_npins) return;
+    wchar_t t[48];
+    wcscpy(t, g_pins[from]);
+    for (int i = from; i < g_npins - 1; i++) wcscpy(g_pins[i], g_pins[i + 1]);
+    for (int i = g_npins - 1; i > to; i--) wcscpy(g_pins[i], g_pins[i - 1]);
+    wcscpy(g_pins[to], t);
+    pins_save();
+}
 static int pins_strip(int cx0, int top, int cx1) { /* chips at the top of the Crosshair page; returns where the page goes on */
     if (g_npins < 0) pins_load();
     if (!g_npins) return top;
@@ -11785,8 +13003,14 @@ static int pins_strip(int cx0, int top, int cx1) { /* chips at the top of the Cr
     q_text(x, y, x + dpx(60), y + hgt, L"Pinned", F_SMALL, C_DIM, DT_LEFT);
     x += text_w(F_SMALL, L"Pinned") + dpx(12);
     for (int k = 0; k < g_npins; k++) {
-        int w = text_w(F_SMALL, g_pins[k]) + dpx(40), hv = hov(H_PIN, k), hx = hov(H_PIN, 100 + k);
+        int w = text_w(F_SMALL, g_pins[k]) + dpx(40), hv = hov(H_PIN, k) || g_pin_drag == k, hx = hov(H_PIN, 100 + k);
         if (x + w > cx1) break;
+        SetRect(&g_pin_r[k], x, y, x + w, y + hgt);
+        if (g_pin_drag >= 0 && g_pin_moved) { /* dragging: where it will land */
+            int t = pin_drop_index(), slot = 0;
+            for (int j = 0; j < k; j++) if (j != g_pin_drag) slot++;
+            if (k != g_pin_drag && slot == t) p_fill(x - dpx(5), y + dpx(2), x - dpx(3), y + hgt - dpx(2), C_ACCENT);
+        }
         p_rrect((float)x, (float)y, (float)(x + w), (float)(y + hgt), dpf(14), 0, hv || hx ? C_HOVER : C_CARD, hv || hx ? 1.0f : 0.8f);
         p_rrect((float)x, (float)y, (float)(x + w), (float)(y + hgt), dpf(14), 1, hv ? C_ACCENT : C_BORDER, 1);
         float sx = x + dpf(13), sy = y + hgt / 2.0f; /* a pin */
@@ -11802,41 +13026,118 @@ static int pins_strip(int cx0, int top, int cx1) { /* chips at the top of the Cr
         hit(x + w - dpx(22), y, x + w, y + hgt, H_PIN, 100 + k);
         x += w + dpx(8);
     }
+    if (g_pin_drag >= 0 && g_pin_moved && g_npins > 0) { /* dropping at the end */
+        int t = pin_drop_index(), last = g_npins - 1 == g_pin_drag ? g_npins - 2 : g_npins - 1;
+        if (t == g_npins - 1 && last >= 0) p_fill(g_pin_r[last].right + dpx(3), y + dpx(2), g_pin_r[last].right + dpx(5), y + hgt - dpx(2), C_ACCENT);
+    }
     return top + hgt + dpx(12);
+}
+static BYTE g_mfx_keep[3];
+static int main_fx_begin(void) { /* the main layer's color right now (rainbow / color shift) and its gradient, for a picture */
+    g_mfx_keep[0] = g_dyn_r; g_mfx_keep[1] = g_dyn_g; g_mfx_keep[2] = g_dyn_b;
+    float t = (GetTickCount() % 3600000u) / 1000.0f, sp = ANIM_SPEEDS[S.anim_speed];
+    int col = S.color;
+    if (S.anim == 1) { hsv_rgb(t * 0.15f * sp, &g_dyn_r, &g_dyn_g, &g_dyn_b); col = -1; }
+    else if (S.anim >= 3) {
+        COLORREF c = xshift_at(S.anim - 3, t * 0.12f * sp);
+        g_dyn_r = GetRValue(c); g_dyn_g = GetGValue(c); g_dyn_b = GetBValue(c);
+        col = -1;
+    }
+    fx_grad_set(1);
+    return col;
+}
+static void main_fx_end(void) { fx_grad_set(0); g_dyn_r = g_mfx_keep[0]; g_dyn_g = g_mfx_keep[1]; g_dyn_b = g_mfx_keep[2]; }
+static int layer_has_fx(int l2) { return l2 ? (S.l2_anim || S.l2_grad) : (S.anim == 1 || S.anim >= 3 || S.grad); }
+/* ---- favorites: starred crosshairs sit at the top of the Crosshair page (ini fav_styles, in the order you starred them) ---- */
+static int fav_list(int *out) {
+    wchar_t v[200];
+    int n = 0;
+    ini_get_str(L"fav_styles", L"", v, 200);
+    for (wchar_t *c = v; *c && n < NSTYLES;) {
+        wchar_t *e;
+        int st = (int)wcstol(c, &e, 10), dup = 0;
+        if (e == c) break;
+        for (int i = 0; i < n; i++) if (out[i] == st) dup = 1;
+        if (st >= 0 && st < NSTYLES && !dup) out[n++] = st;
+        c = *e == L',' ? e + 1 : e;
+    }
+    return n;
+}
+static int fav_toggle(int st) { /* 1 = it's a favorite now */
+    int l[NSTYLES + 1], n = fav_list(l), had = 0, m = 0;
+    for (int i = 0; i < n; i++) { if (l[i] == st) had = 1; else l[m++] = l[i]; }
+    if (!had && m < NSTYLES) l[m++] = st;
+    wchar_t v[200] = L"";
+    for (int i = 0; i < m; i++) wsprintfW(v + lstrlenW(v), i ? L",%d" : L"%d", l[i]);
+    ini_set_str(L"fav_styles", v);
+    return !had;
+}
+static void style_tile(int i, int x, int y, int tw, int th, int fav) {
+    int sel = i == (g_edit_l2 ? S.l2_style : S.style), h = hov(H_STYLE, i) || (i >= 0 && hov(H_FAV, i));
+    p_rrect((float)x, (float)y, (float)(x + tw), (float)(y + th), dpf(8), 0, sel || h ? C_HOVER : C_CARD, sel || h ? 1.0f : 0.55f);
+    if (sel) p_rrect((float)x, (float)y, (float)(x + tw), (float)(y + th), dpf(8), dpf(1.5f), C_ACCENT, 1);
+    if (i < 0) { /* layer 2: a "No layer" tile */
+        float mx = x + tw / 2.0f, my = (float)(y + dpx(36));
+        p_circle(mx, my, dpf(13), dpf(2), C_MUTED, 1);
+        p_line(mx - dpf(9), my + dpf(9), mx + dpf(9), my - dpf(9), dpf(2), C_MUTED, 1);
+        q_text(x + dpx(3), y + th - dpx(26), x + tw - dpx(3), y + th - dpx(8), L"No layer", F_SMALL, sel ? C_TEXT : C_MUTED, DT_CENTER);
+        hit(x, y, x + tw, y + th, H_STYLE, -1);
+        return;
+    }
+    COLORREF gold = theme_is_light() ? RGB(160, 110, 0) : C_GOLD;
+    int n = dpx(58);
+    if (sel || h || g_tiles_mine || layer_has_fx(g_edit_l2)) { /* your colors, with two-tone / color-changing on every tile */
+        int col = g_edit_l2 ? l2_fx_begin() : main_fx_begin();
+        p_crosshair(x + tw / 2.0f, (float)(y + dpx(36)), n, i, col, n * 0.27f, dpx(2) < 2 ? 2 : dpx(2), S.outline, 1.0f);
+        if (g_edit_l2) l2_fx_end(); else main_fx_end();
+    } else { /* the rest in the theme's colors, so the grid matches the theme */
+        COLORREF ink = i >= OWNER_STYLE0 ? gold : lerpc(C_TEXT, C_ACCENT, 0.18f);
+        g_dyn_r = GetRValue(ink); g_dyn_g = GetGValue(ink); g_dyn_b = GetBValue(ink);
+        p_crosshair(x + tw / 2.0f, (float)(y + dpx(36)), n, i, -1, n * 0.27f, dpx(2) < 2 ? 2 : dpx(2), 0, 0.92f);
+    }
+    q_text(x + dpx(3), y + th - dpx(26), x + tw - dpx(3), y + th - dpx(8), STYLE_NAMES[i],
+           fitf(STYLE_NAMES[i], tw - dpx(6), F_SMALL, F_XS, F_XS), i >= OWNER_STYLE0 ? gold : sel ? C_TEXT : C_MUTED, DT_CENTER);
+    if (i >= OWNER_STYLE0) q_text(x + dpx(6), y + dpx(4), x + tw - dpx(20), y + dpx(18), L"Owner", F_XS, gold, DT_LEFT);
+    hit(x, y, x + tw, y + th, H_STYLE, i);
+    if (fav || h) { /* the star: gold when it's a favorite */
+        float sx = x + tw - dpf(13), sy = y + dpf(13);
+        int hs = hov(H_FAV, i);
+        if (hs) p_circle(sx, sy, dpf(11), 0, lerpc(C_HOVER, C_TEXT, 0.12f), 1);
+        p_star(sx, sy, dpf(6.5f), fav ? gold : hs ? C_TEXT : C_MUTED, 1);
+        if (!fav) p_star(sx, sy, dpf(3.8f), hs ? lerpc(C_HOVER, C_TEXT, 0.12f) : C_HOVER, 1); /* hollow until you click it */
+        hit((int)(sx - dpf(12)), (int)(sy - dpf(12)), (int)(sx + dpf(12)), (int)(sy + dpf(12)), H_FAV, i);
+    }
 }
 static void tab_crosshair(int cx0, int top, int cx1) {
     top = pins_strip(cx0, top, cx1);
     int cols = 7, gap = dpx(8);
     int tw = (cx1 - cx0 - gap * (cols - 1)) / cols, th = dpx(88);
-    for (int i = 0, slot = 0; i < NSTYLES; i++) {
-        if (!style_shown(i)) continue;
-        int x = cx0 + (slot % cols) * (tw + gap), y = top + (slot / cols) * (th + gap);
-        slot++;
-        int sel = i == (g_edit_l2 ? S.l2_style : S.style), h = hov(H_STYLE, i);
-        p_rrect((float)x, (float)y, (float)(x + tw), (float)(y + th), dpf(8), 0, sel || h ? C_HOVER : C_CARD, sel || h ? 1.0f : 0.55f);
-        if (sel) p_rrect((float)x, (float)y, (float)(x + tw), (float)(y + th), dpf(8), dpf(1.5f), C_ACCENT, 1);
-        int n = dpx(58);
-        if (sel || h || g_tiles_mine) p_crosshair(x + tw / 2.0f, (float)(y + dpx(36)), n, i, g_edit_l2 ? S.l2_color : S.color, n * 0.27f, dpx(2) < 2 ? 2 : dpx(2), S.outline, 1.0f);
-        else { /* the rest in the theme's colors, so the grid matches the theme */
-            COLORREF ink = i >= OWNER_STYLE0 ? (theme_is_light() ? RGB(160, 110, 0) : C_GOLD) : lerpc(C_TEXT, C_ACCENT, 0.18f);
-            g_dyn_r = GetRValue(ink); g_dyn_g = GetGValue(ink); g_dyn_b = GetBValue(ink);
-            p_crosshair(x + tw / 2.0f, (float)(y + dpx(36)), n, i, -1, n * 0.27f, dpx(2) < 2 ? 2 : dpx(2), 0, 0.92f);
+    int fl[NSTYLES], nf = fav_list(fl), shown = 0;
+    unsigned char isfav[NSTYLES] = {0};
+    for (int k = 0; k < nf; k++) if (style_shown(fl[k])) { isfav[fl[k]] = 1; shown++; }
+    if (shown) { /* your favorites first, under their own heading */
+        tip_row(cx0, top, cx1, top + dpx(18), L"Favorites");
+        p_star(cx0 + dpf(7), top + dpf(9), dpf(6), theme_is_light() ? RGB(160, 110, 0) : C_GOLD, 1);
+        q_text(cx0 + dpx(18), top, cx1, top + dpx(18), L"Favorites", F_SMALL, C_DIM, DT_LEFT);
+        top += dpx(24);
+        for (int k = 0, slot = 0; k < nf; k++) {
+            if (!isfav[fl[k]]) continue;
+            style_tile(fl[k], cx0 + (slot % cols) * (tw + gap), top + (slot / cols) * (th + gap), tw, th, 1);
+            slot++;
         }
-        q_text(x + dpx(3), y + th - dpx(26), x + tw - dpx(3), y + th - dpx(8), STYLE_NAMES[i],
-               fitf(STYLE_NAMES[i], tw - dpx(6), F_SMALL, F_XS, F_XS), i >= OWNER_STYLE0 ? (theme_is_light() ? RGB(160, 110, 0) : C_GOLD) : sel ? C_TEXT : C_MUTED, DT_CENTER);
-        if (i >= OWNER_STYLE0) q_text(x + dpx(6), y + dpx(4), x + tw - dpx(6), y + dpx(18), L"Owner", F_XS, (theme_is_light() ? RGB(160, 110, 0) : C_GOLD), DT_LEFT);
-        hit(x, y, x + tw, y + th, H_STYLE, i);
-        if (g_edit_l2 && slot == NSTYLES_SHOWN_LAST) { /* layer 2: a "None" tile in the free slot */
-            int x2 = cx0 + (slot % cols) * (tw + gap), y2 = top + (slot / cols) * (th + gap), s2 = S.l2_style < 0, h2 = hov(H_STYLE, -1);
-            p_rrect((float)x2, (float)y2, (float)(x2 + tw), (float)(y2 + th), dpf(12), 0, h2 ? C_HOVER : C_CARD, 1);
-            p_rrect((float)x2, (float)y2, (float)(x2 + tw), (float)(y2 + th), dpf(12), s2 ? dpf(2) : 1, s2 ? C_ACCENT : C_BORDER, 1);
-            float mx = x2 + tw / 2.0f, my = (float)(y2 + dpx(36));
-            p_circle(mx, my, dpf(13), dpf(2), C_MUTED, 1);
-            p_line(mx - dpf(9), my + dpf(9), mx + dpf(9), my - dpf(9), dpf(2), C_MUTED, 1);
-            q_text(x2 + dpx(3), y2 + th - dpx(26), x2 + tw - dpx(3), y2 + th - dpx(8), L"No layer", F_SMALL, s2 ? C_TEXT : C_MUTED, DT_CENTER);
-            hit(x2, y2, x2 + tw, y2 + th, H_STYLE, -1);
-        }
+        top += ((shown + cols - 1) / cols) * (th + gap) + dpx(6);
+        q_text(cx0, top, cx1, top + dpx(18), L"All crosshairs", F_SMALL, C_DIM, DT_LEFT);
+        top += dpx(24);
     }
+    int slot = 0;
+    for (int i = 0; i <= NSTYLES; i++) {
+        int st = i < NSTYLES ? i : -1;
+        if (st >= 0 && (!style_shown(st) || isfav[st])) continue;
+        if (st < 0 && !g_edit_l2) continue; /* layer 2 only: "No layer", last */
+        style_tile(st, cx0 + (slot % cols) * (tw + gap), top + (slot / cols) * (th + gap), tw, th, 0);
+        slot++;
+    }
+    g_page_end = top + ((slot + cols - 1) / cols) * (th + gap) - gap;
 }
 
 static void color_dot(float x, float y, float R, int i, int sel, int h) {
@@ -11922,6 +13223,7 @@ static void color_drag(int mode, int x, int y) {
 }
 /* typing in a field on the Color page: 1 = the color code, 2 = a saved color's name */
 static int g_cedit;
+static int g_cedit_prof; /* kind 4: the profile being renamed */
 static wchar_t g_cedit_buf[200];
 static COLORREF g_cedit_col;
 static int g_cedit_fresh; /* the old text is selected: typing replaces it */
@@ -11964,6 +13266,7 @@ static void cedit_start(int kind, COLORREF c) {
     g_tip_show = 0;
     if (kind == 1) wsprintfW(g_cedit_buf, L"%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
     else if (kind == 3) { lstrcpynW(g_cedit_buf, g_fb_text, 200); g_cedit_fresh = 0; }
+    else if (kind == 4) { wchar_t l[32]; prof_label(g_cedit_prof, l); lstrcpynW(g_cedit_buf, l, 25); }
     else color_name_get(c, g_cedit_buf, 25);
 }
 static void cedit_commit(int quiet) {
@@ -11979,6 +13282,17 @@ static void cedit_commit(int quiet) {
             wsprintfW(m, L"Using #%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
             if (!quiet) ui_set_status(m);
         } else if (!quiet) ui_set_status(L"Color codes look like #FF0080 (6 letters and numbers).");
+    } else if (k == 4) { /* a profile's name (empty: back to "Profile N") */
+        wchar_t *t = g_cedit_buf, def[28];
+        int p = clampi(g_cedit_prof, 0, NPROF - 1);
+        while (*t == L' ') t++;
+        int n = lstrlenW(t);
+        while (n && t[n - 1] == L' ') t[--n] = 0;
+        wsprintfW(def, L"Profile %d", p + 1);
+        lstrcpynW(g_prof_name[p], wcscmp(t, def) ? t : L"", 25);
+        prof_write(p);
+        prof_label(p, def);
+        if (!quiet) { _snwprintf(m, 96, L"Named it \"%s\".", def); m[95] = 0; ui_set_status(m); }
     } else if (k == 2) {
         wchar_t *t = g_cedit_buf;
         while (*t == L' ') t++;
@@ -12035,7 +13349,6 @@ static void fb_send(void) {
     ui_set_status(L"Sending your feedback...");
 }
 /* A crosshair code on the clipboard when the panel opens: offer it (once per code). */
-static wchar_t g_clip_code[28];
 static void clip_check(void) {
     wchar_t t[64] = L"", cur[32], seen[32] = L"";
     if (!OpenClipboard(g_keydlg)) return;
@@ -12397,12 +13710,107 @@ static void tab_color(int cx0, int top, int cx1) {
             float x = rx0 + (i % cols) * cw + cw / 2.0f, yc = (float)(y + (i / cols) * chh + dpx(16));
             int sel = i == (g_edit_l2 ? S.l2_color : S.color);
             color_dot(x, yc, dpf(14), i, sel, hov(H_COLOR, i));
+            if (sel && (g_edit_l2 ? S.l2_grad && !S.l2_anim : S.grad == 2)) { /* your two-tone, shown on the color */
+                int g2 = g_edit_l2 ? S.l2_grad_color : S.grad_color;
+                COLORREF c2 = RGB(COLORS[g2].r, COLORS[g2].g, COLORS[g2].b);
+                if (g_edit_l2 ? S.l2_grad_dir : S.grad_dir) { p_circle(x, yc, dpf(14), 0, c2, 1); p_circle(x, yc, dpf(7.7f), 0, RGB(COLORS[i].r, COLORS[i].g, COLORS[i].b), 1); }
+                else p_arc(x, yc, dpf(7), dpf(14), -1.5708f, 3.14159f, c2, 1);
+            }
             int hard = cb_hard(i);
             if (hard && !sel) p_circle(x, yc, dpf(15), 0, C_BG, 0.62f);
             q_text((int)x - cw / 2, (int)yc + dpx(20), (int)x + cw / 2, (int)yc + dpx(36), COLORS[i].name, F_XS, sel ? C_TEXT : hard ? C_DIM : C_MUTED, DT_CENTER);
             hit((int)x - cw / 2 + dpx(2), (int)yc - dpx(18), (int)x + cw / 2 - dpx(2), (int)yc + dpx(36), H_COLOR, i);
         }
         y += ((CUSTOM_COLOR + cols - 1) / cols) * chh + dpx(6);
+        const int L2 = g_edit_l2; /* the two sections below work on the layer you're editing */
+        const int c_main = L2 ? S.l2_color : S.color, c_grad = L2 ? S.l2_grad : S.grad, c_gcol = L2 ? S.l2_grad_color : S.grad_color,
+                  c_gdir = L2 ? S.l2_grad_dir : S.grad_dir, c_anim = L2 ? S.l2_anim : S.anim;
+        { /* two-tone: two colors in one crosshair, big like the colors above */
+            q_text_ex(rx0, y, cx1, y + dpx(18), L"Two-tone", F_SMALL, C_DIM, DT_LEFT, 0);
+            { /* the pair you point at, or the one in use */
+                int k = g_hk == H_TWOTONE && g_hv >= 0 && g_hv < NTWOTONE ? g_hv : -1;
+                int a = k >= 0 ? TWOTONE[k][0] : c_main, b = k >= 0 ? TWOTONE[k][1] : c_gcol;
+                if (k >= 0 || c_grad == 2) {
+                    wchar_t t[64];
+                    wsprintfW(t, L"\x00B7  %s and %s", COLORS[a].name, COLORS[b].name);
+                    int lx = rx0 + text_w(F_SMALL, L"Two-tone") + dpx(8);
+                    q_text(lx, y, cx1 - dpx(130), y + dpx(18), t, F_SMALL, k >= 0 ? C_TEXT : C_ACCLT, DT_LEFT | DT_END_ELLIPSIS);
+                }
+            }
+            { /* left / right or inside / outside: a chip at the right */
+                const wchar_t *sp = c_gdir ? L"Inside / outside" : L"Left / right";
+                int mw = text_w(F_XS, sp) + dpx(30), mx1 = cx1 - dpx(4), mx0 = mx1 - mw, my0 = y - dpx(3), my1 = y + dpx(19), hv = hov(L2 ? H_L2DIR : H_GRADDIR, !c_gdir);
+                p_rrect((float)mx0, (float)my0, (float)mx1, (float)my1, dpf(11), 0, hv ? lerpc(C_CARD, C_ACCENT, 0.22f) : C_CARD, 1);
+                p_rrect((float)mx0, (float)my0, (float)mx1, (float)my1, dpf(11), 1, hv ? C_ACCENT : C_BORDER, 1);
+                float ix = mx0 + dpf(12), iy = (my0 + my1) / 2.0f;
+                if (c_gdir) { p_circle(ix, iy, dpf(5), 0, C_ACC2, 1); p_circle(ix, iy, dpf(2.6f), 0, C_ACCENT, 1); }
+                else { p_circle(ix, iy, dpf(5), 0, C_ACCENT, 1); p_arc(ix, iy, dpf(2.5f), dpf(5), -1.5708f, 3.14159f, C_ACC2, 1); }
+                q_text(mx0 + dpx(22), my0, mx1 - dpx(6), my1, sp, F_XS, hv ? C_TEXT : C_MUTED, DT_LEFT);
+                hit(mx0, my0, mx1, my1, L2 ? H_L2DIR : H_GRADDIR, !c_gdir);
+                tip_row(mx0, my0, mx1, my1, L"Two-tone split");
+            }
+            y += dpx(22);
+            {
+                int tc = 5, tw = (cx1 - rx0) / tc;
+                for (int k = 0; k < NTWOTONE; k++) {
+                    float x = rx0 + (k % tc) * tw + tw / 2.0f, yc = (float)(y + (k / tc) * dpx(42) + dpx(18));
+                    int a = TWOTONE[k][0], b = TWOTONE[k][1], hv = hov(H_TWOTONE, k), sel = c_grad == 2 && c_main == a && c_gcol == b;
+                    float R = dpf(14);
+                    if (hv || sel) p_circle(x, yc, R + dpf(6), 0, C_HOVER, 1);
+                    if (sel) p_circle(x, yc, R + dpf(6), dpf(2), C_ACCENT, 1);
+                    COLORREF ca = RGB(COLORS[a].r, COLORS[a].g, COLORS[a].b), cb = RGB(COLORS[b].r, COLORS[b].g, COLORS[b].b);
+                    if (c_gdir) { p_circle(x, yc, R, 0, cb, 1); p_circle(x, yc, R * 0.55f, 0, ca, 1); }
+                    else { p_circle(x, yc, R, 0, ca, 1); p_arc(x, yc, R / 2, R, -1.5708f, 3.14159f, cb, 1); }
+                    p_circle(x, yc, R, 1, C_TEXT, 0.14f);
+                    hit((int)x - tw / 2 + dpx(2), (int)yc - dpx(20), (int)x + tw / 2 - dpx(2), (int)yc + dpx(20), H_TWOTONE, k);
+                    tip_row((int)x - tw / 2 + dpx(2), (int)yc - dpx(20), (int)x + tw / 2 - dpx(2), (int)yc + dpx(20), L"Two-tone");
+                }
+                y += ((NTWOTONE + tc - 1) / tc) * dpx(42) + dpx(8);
+            }
+        }
+        { /* color-changing: Rainbow and the Color shift sets */
+            q_text_ex(rx0, y, cx1, y + dpx(18), L"Color-changing", F_SMALL, C_DIM, DT_LEFT, 0);
+            int cur = c_grad ? -1 : c_anim == 1 ? 0 : c_anim >= 3 ? c_anim - 2 : -1;
+            int k0 = g_hk == H_XSHIFT && g_hv >= 0 && g_hv < NSHIFT ? g_hv + 1 : g_hk == H_RAINBOW ? 0 : -1;
+            int show = k0 >= 0 ? k0 : cur;
+            if (show >= 0) {
+                wchar_t t[64];
+                wchar_t d[80];
+                shift_desc(show - 1, L2, d);
+                wsprintfW(t, L"\x00B7  %s", d);
+                q_text(rx0 + text_w(F_SMALL, L"Color-changing") + dpx(8), y, cx1, y + dpx(18), t, F_SMALL, k0 >= 0 ? C_TEXT : C_ACCLT, DT_LEFT);
+            }
+            y += dpx(22);
+            if (L2) { g_xs_a = S.l2_color; g_xs_b = S.color; } /* layer 2's "custom fade": its color and the main one */
+            {
+                int tc = 5, tw = (cx1 - rx0) / tc;
+                float now = (GetTickCount() % 3600000u) / 1000.0f;
+                for (int k = 0; k <= NSHIFT; k++) {
+                    float x = rx0 + (k % tc) * tw + tw / 2.0f, yc = (float)(y + (k / tc) * dpx(42) + dpx(18)), R = dpf(14);
+                    int hk = k ? H_XSHIFT : H_RAINBOW, hv2 = k ? k - 1 : 0, hv = hov(hk, hv2), sel = cur == k;
+                    if (hv || sel) p_circle(x, yc, R + dpf(6), 0, C_HOVER, 1);
+                    if (sel) p_circle(x, yc, R + dpf(6), dpf(2), C_ACCENT, 1);
+                    if (k == 0) { /* rainbow ring */
+                        for (int j = 0; j < 12; j++) {
+                            BYTE r, g, b;
+                            hsv_rgb(j / 12.0f, &r, &g, &b);
+                            p_arc(x, yc, R * 0.7f, R * 0.6f, -1.5708f + j * 0.5236f, 0.5636f, RGB(r, g, b), 1);
+                        }
+                        BYTE r, g, b;
+                        hsv_rgb(now * 0.15f * ANIM_SPEEDS[S.anim_speed], &r, &g, &b);
+                        p_circle(x, yc, R * 0.42f, 0, RGB(r, g, b), 1);
+                    } else {
+                        int n = XSHIFT_N[k - 1];
+                        for (int j = 0; j < n; j++) p_arc(x, yc, R * 0.7f, R * 0.6f, -1.5708f + j * 6.2832f / n, 6.2832f / n + 0.04f, xshift_stop(k - 1, j), 1);
+                        p_circle(x, yc, R * 0.42f, 0, xshift_at(k - 1, now * 0.12f * ANIM_SPEEDS[S.anim_speed]), 1);
+                    }
+                    hit((int)x - tw / 2 + dpx(2), (int)yc - dpx(20), (int)x + tw / 2 - dpx(2), (int)yc + dpx(20), hk, hv2);
+                }
+                y += ((NSHIFT + 1 + tc - 1) / tc) * dpx(42) + dpx(8);
+                if (cur >= 0 || k0 >= 0) g_anim_until = GetTickCount() + 80; /* keep the dots moving */
+                g_xs_a = g_xs_b = -1;
+            }
+        }
         COLORREF rc[8], sc[8];
         int nr = swatch_list(L"recent_colors", rc, 8), ns = swatch_list(L"saved_colors", sc, 8);
         for (int row = 0; row < 2; row++) {
@@ -12541,7 +13949,27 @@ static void tip_show_me(int i) {
 }
 static void prev_hint(const wchar_t *t) { lstrcpynW(g_phint, t, 64); g_phint_t = GetTickCount() | 1; g_anim_until = g_phint_t + 1150; }
 static int g_prev_bare; /* draw_preview without the caption and background dots (Mini mode) */
+static void draw_preview_now(int x0, int y0, int x1, int y1);
 static void draw_preview(int x0, int y0, int x1, int y1) {
+    if (g_clip_code[0] && g_hk == H_CLIPUSE && !g_prev_bare) { /* pointing at "You copied a code": show that crosshair */
+        Settings keep = S;
+        BYTE kr = COLORS[CUSTOM_COLOR].r, kg = COLORS[CUSTOM_COLOR].g, kb = COLORS[CUSTOM_COLOR].b;
+        if (xh_code_apply(g_clip_code)) {
+            S.l2_style = -1;
+            draw_preview_now(x0, y0, x1, y1);
+            const wchar_t *lb = L"The copied crosshair";
+            int lw = text_w(F_XS, lb) + dpx(16);
+            p_rrect((float)(x0 + dpx(6)), (float)(y0 + dpx(6)), (float)(x0 + dpx(6) + lw), (float)(y0 + dpx(24)), dpf(9), 0, C_ACCENT, 0.92f);
+            q_text(x0 + dpx(6), y0 + dpx(6), x0 + dpx(6) + lw, y0 + dpx(24), lb, F_XS, C_ONACC, DT_CENTER);
+            g_anim_until = GetTickCount() + 60;
+        } else draw_preview_now(x0, y0, x1, y1);
+        S = keep;
+        COLORS[CUSTOM_COLOR].r = kr; COLORS[CUSTOM_COLOR].g = kg; COLORS[CUSTOM_COLOR].b = kb;
+        return;
+    }
+    draw_preview_now(x0, y0, x1, y1);
+}
+static void draw_preview_now(int x0, int y0, int x1, int y1) {
     float cx = (x0 + x1) / 2.0f, cy = (y0 + y1) / 2.0f, hw = (x1 - x0) / 2.0f, hh = (y1 - y0) / 2.0f, r = dpf(14) * g_th.radius * g_sharp;
     int horizon = y0 + (int)((y1 - y0) * 0.64f);
     int ix0, iy0, ix1, iy1;
@@ -12603,10 +14031,13 @@ static void draw_preview(int x0, int y0, int x1, int y1) {
         p_crosshair(cx, cy, n, S.style, col, (float)SIZES[S.size] * fx_scale(), S.thick, S.outline,
                     OPACITIES[S.opacity] / 100.0f * om);
         fx_grad_set(0);
-        if (S.l2_style >= 0)
-            p_crosshair(cx, cy, n, S.l2_style, S.l2_color, (float)SIZES[S.l2_size] * fx_scale(), S.thick, S.outline, OPACITIES[S.opacity] / 100.0f * om);
+        if (S.l2_style >= 0) {
+            int l2c = l2_fx_begin();
+            p_crosshair(cx, cy, n, S.l2_style, l2c, (float)SIZES[S.l2_size] * fx_scale(), S.thick, S.outline, OPACITIES[S.opacity] / 100.0f * om);
+            l2_fx_end();
+        }
         g_rot = 0;
-        if (S.anim || S.motion) g_anim_until = GetTickCount() + 60; /* keep the preview moving */
+        if (fx_moving()) g_anim_until = GetTickCount() + 60; /* keep the preview moving */
     }
     if (side) {
         SetRect(&g_prev_r, x0, y0, x1, y1);
@@ -12728,15 +14159,38 @@ static void tab_fx(int cx0, int top, int cx1) {
     if (sw > dpx(400)) sw = dpx(400);
     toggle_line(cx0, lx1, y, L"Glow", L"Adds a soft glow", S.glow, T_GLOW);
     y += dpx(66);
-    static const wchar_t *FX[] = {L"Off", L"Rainbow", L"Pulse", L"Gradient"};
-    fx_row(cx0, lx1, y, sw, L"Color effect", S.grad ? L"Blends into a second color" : L"Animate or blend the color");
-    draw_segmented(lx1 - sw, y + dpx(3), lx1, y + dpx(37), FX, 4, S.grad ? 3 : S.anim, H_FXSEG);
+    static const wchar_t *FX[] = {L"Off", L"Rainbow", L"Shift", L"Pulse", L"Gradient", L"Two-tone"};
+    int fxw = lx1 - (lx1 - sw * 3 / 2 > cx0 + dpx(130) ? lx1 - sw * 3 / 2 : cx0 + dpx(130));
+    fx_row(cx0, lx1, y, fxw, L"Color effect", S.grad == 2 ? (S.grad_dir ? L"One color inside, another outside" : L"Two colors, split down the middle")
+                                             : S.grad ? L"Blends into a second color" : S.anim >= 3 ? L"Drifts through colors" : L"Animate or blend the color");
+    draw_segmented(lx1 - sw * 3 / 2 > cx0 + dpx(130) ? lx1 - sw * 3 / 2 : cx0 + dpx(130), y + dpx(3), lx1, y + dpx(37), FX, 6,
+                   S.grad == 2 ? 5 : S.grad ? 4 : S.anim >= 3 ? 2 : S.anim == 2 ? 3 : S.anim, H_FXSEG);
     y += dpx(60);
-    if (S.grad) { /* the gradient's second color and direction */
+    if (S.anim >= 3 && !S.grad) { /* Color shift: which colors */
+        q_text(cx0, y, lx1, y + dpx(22), L"Color set", F_TEXT, C_TEXT, DT_LEFT);
+        {
+            int hk = g_hk == H_XSHIFT && g_hv >= 0 && g_hv < NSHIFT;
+            wchar_t d[80];
+            shift_desc(hk ? g_hv : S.anim - 3, 0, d);
+            q_text(cx0 + text_w(F_TEXT, L"Color set") + dpx(10), y, lx1, y + dpx(22), d, F_SMALL, hk ? C_MUTED : C_ACCLT, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        for (int k = 0; k < NSHIFT; k++) {
+            float sx = cx0 + dpf(16) + k * dpf(38), sy = y + dpf(44);
+            int sel = S.anim - 3 == k, hv = hov(H_XSHIFT, k);
+            if (sel || hv) p_circle(sx, sy, dpf(15), dpf(2), sel ? C_ACCENT : C_MUTED, 1);
+            int n = XSHIFT_N[k];
+            for (int j = 0; j < n; j++) p_arc(sx, sy, dpf(8.4f), dpf(5.2f), -1.5708f + j * 6.2832f / n, 6.2832f / n + 0.04f, xshift_stop(k, j), 1);
+            p_circle(sx, sy, dpf(5.2f), 0, xshift_at(k, (GetTickCount() % 3600000u) / 1000.0f * 0.12f * ANIM_SPEEDS[S.anim_speed]), 1);
+            hit((int)(sx - dpf(17)), (int)(sy - dpf(17)), (int)(sx + dpf(17)), (int)(sy + dpf(17)), H_XSHIFT, k);
+        }
+        y += dpx(70);
+    }
+    if (S.grad || S.anim == 3) { /* the gradient's second color and direction (or the color "custom fade" fades into) */
         static const wchar_t *GD[] = {L"Across", L"From center"};
         tip_row(cx0, y, lx1, y + dpx(76), L"Gradient");
-        q_text(cx0, y, lx1, y + dpx(22), L"Blend into", F_TEXT, C_TEXT, DT_LEFT);
-        draw_segmented(lx1 - dpx(240), y - dpx(4), lx1, y + dpx(26), GD, 2, S.grad_dir, H_GRADDIR);
+        static const wchar_t *TS[] = {L"Left / right", L"Inside / outside"};
+        q_text(cx0, y, lx1, y + dpx(22), !S.grad ? L"Fade to" : S.grad == 2 ? L"Second color" : L"Blend into", F_TEXT, C_TEXT, DT_LEFT);
+        if (S.grad) draw_segmented(lx1 - dpx(260), y - dpx(4), lx1, y + dpx(26), S.grad == 2 ? TS : GD, 2, S.grad_dir, H_GRADDIR);
         int n = 0, gap = dpx(4), d = dpx(22), x = cx0;
         for (int i = 0; i < NCOLORS; i++, n++) {
             int sel = S.grad_color == i, hv = hov(H_GRADCOL, i);
@@ -12753,9 +14207,19 @@ static void tab_fx(int cx0, int top, int cx1) {
     }
     {
         static const wchar_t *MO[] = {L"Off", L"Breathe", L"Spin"};
-        fx_row(cx0, lx1, y, sw * 3 / 4, L"Motion", S.motion == 2 ? L"Slowly turns around its center" : S.motion ? L"Grows and shrinks a little" : L"Move the whole crosshair");
-        draw_segmented(lx1 - sw * 3 / 4, y + dpx(3), lx1, y + dpx(37), MO, 3, S.motion, H_MOTION);
-        y += dpx(60);
+        fx_row(cx0, lx1, y, sw * 3 / 4, L"Motion", S.motion >= 2 ? L"Slowly turns around its center" : S.motion ? L"Grows and shrinks a little" : L"Move the whole crosshair");
+        draw_segmented(lx1 - sw * 3 / 4, y + dpx(3), lx1, y + dpx(37), MO, 3, S.motion >= 2 ? 2 : S.motion, H_MOTION);
+        y += dpx(52);
+        if (S.motion) { /* how: which way it spins, or how much it breathes */
+            static const wchar_t *DIR[] = {L"Clockwise", L"Counter-clockwise"}, *AMT[] = {L"Subtle", L"Normal", L"Bold"};
+            int spin = S.motion >= 2;
+            q_text(cx0 + dpx(14), y, lx1, y + dpx(30), spin ? L"Direction" : L"How much", F_SMALL, C_MUTED, DT_LEFT);
+            p_line(cx0 + dpf(4), (float)y - dpf(4), cx0 + dpf(4), y + dpf(15), dpf(1.2f), C_BORDER, 1);
+            p_line(cx0 + dpf(4), y + dpf(15), cx0 + dpf(10), y + dpf(15), dpf(1.2f), C_BORDER, 1);
+            if (spin) draw_segmented(lx1 - sw * 3 / 4, y, lx1, y + dpx(30), DIR, 2, S.motion - 2, H_SPINDIR);
+            else draw_segmented(lx1 - sw * 3 / 4, y, lx1, y + dpx(30), AMT, 3, S.breathe, H_BREATHE);
+            y += dpx(44);
+        } else y += dpx(8);
     }
     static const wchar_t *SP[] = {L"Slow", L"Medium", L"Fast"};
     fx_row(cx0, lx1, y, sw * 3 / 4, L"Effect speed", L"For rainbow, pulse and motion");
@@ -12769,65 +14233,248 @@ static void tab_fx(int cx0, int top, int cx1) {
 }
 
 static void setting_row(int x0, int y, int x1, int ctrl_w, const wchar_t *title, const wchar_t *sub, int hk, int hv);
-static void tab_profiles(int cx0, int top, int cx1) {
-    int gap = dpx(16), cw = (cx1 - cx0 - 2 * gap) / 3, ch = dpx(228);
-    if (g_want_recent) { recent_load(); g_want_recent = 0; }
-    wchar_t t[96], sub[128];
-    for (int p = 0; p < NPROF; p++) {
-        Profile *pr = &g_prof[p];
-        int x0 = cx0 + p * (cw + gap), x1 = x0 + cw, y0 = top, y1 = top + ch;
-        int inuse = profile_in_use(p);
-        p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(14), 0, C_CARD, 1);
-        p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(8), inuse ? dpf(1.5f) : 1, inuse ? C_ACCENT : C_BORDER, 1);
-        wsprintfW(t, L"Profile %d", p + 1);
-        q_text(x0 + dpx(16), y0 + dpx(14), x1 - dpx(70), y0 + dpx(36), t, F_BOLD, C_TEXT, DT_LEFT);
-        if (inuse) {
-            q_text(x1 - dpx(80), y0 + dpx(14), x1 - dpx(16), y0 + dpx(36), L"In use", F_SMALL, C_ACCLT, DT_RIGHT);
-        }
-        sub[0] = 0;
-        if (KB[A_PROF1 + p].vk) key_text(KB[A_PROF1 + p], sub);
-        q_text(x0 + dpx(16), y0 + dpx(34), x1 - dpx(14), y0 + dpx(52), sub, F_SMALL, C_MUTED, DT_LEFT);
-        int bx0 = x0 + dpx(14), bx1 = x1 - dpx(14), by0 = y0 + dpx(58), by1 = y0 + dpx(128);
-        p_rrect((float)bx0, (float)by0, (float)bx1, (float)by1, dpf(10), 0, C_BG, 1);
-        float pcx = (bx0 + bx1) / 2.0f, pcy = (by0 + by1) / 2.0f;
-        if (pr->saved) {
-            int keep = S.glow, col = pr->color;
-            S.glow = pr->glow;
-            if (col == CUSTOM_COLOR) {
-                g_dyn_r = (BYTE)(pr->custom >> 16); g_dyn_g = (BYTE)(pr->custom >> 8); g_dyn_b = (BYTE)pr->custom;
-                col = -1;
+/* ---- profile pictures: a 96x96 copy of a picture you pick, kept in our folder as pic_<id>.bmp ---- */
+#define PICN 96
+static struct { unsigned id; uint32_t *px; } g_picc[NPROF];
+static void prof_pic_path(unsigned id, wchar_t *out) { wchar_t n[40]; wsprintfW(n, L"pic_%u.bmp", id); data_file(n, out); }
+static const uint32_t *prof_pic_px(unsigned id) {
+    static int next;
+    if (!id) return NULL;
+    for (int i = 0; i < NPROF; i++) if (g_picc[i].id == id) return g_picc[i].px;
+    wchar_t p[MAX_PATH];
+    int w, h, s = next;
+    next = (next + 1) % NPROF;
+    free(g_picc[s].px);
+    prof_pic_path(id, p);
+    g_picc[s].id = id;
+    g_picc[s].px = p[0] ? pic_load(p, PICN, PICN, 1, &w, &h) : NULL; /* NULL: the file is gone, show the crosshair */
+    return g_picc[s].px;
+}
+static int prof_pic_save(unsigned id, const uint32_t *px) {
+    wchar_t p[MAX_PATH];
+    BYTE hd[54] = {'B', 'M'};
+    DWORD sz = PICN * PICN * 4, n = 0;
+    prof_pic_path(id, p);
+    if (!p[0]) return 0;
+    *(DWORD *)(hd + 2) = 54 + sz; *(DWORD *)(hd + 10) = 54; *(DWORD *)(hd + 14) = 40;
+    *(LONG *)(hd + 18) = PICN; *(LONG *)(hd + 22) = -PICN; *(WORD *)(hd + 26) = 1; *(WORD *)(hd + 28) = 32; *(DWORD *)(hd + 34) = sz;
+    HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    int ok = WriteFile(f, hd, 54, &n, NULL) && WriteFile(f, px, sz, &n, NULL) && n == sz;
+    CloseHandle(f);
+    return ok;
+}
+static void prof_pic_drop(int p) { /* back to the crosshair; the picture's file goes too */
+    wchar_t f[MAX_PATH];
+    if (!g_prof_pic[p]) return;
+    prof_pic_path(g_prof_pic[p], f);
+    if (f[0]) DeleteFileW(f);
+    g_prof_pic[p] = 0;
+}
+static void prof_crosshair(const Profile *pr, float cx, float cy, int n);
+static void prof_avatar(int p, float cx, float cy, float R, COLORREF back) { /* its picture in a circle, or its crosshair */
+    const uint32_t *px = prof_pic_px(g_prof_pic[p]);
+    if (!px) {
+        p_circle(cx, cy, R, 0, back, 1);
+        prof_crosshair(&g_prof[p], cx, cy, (int)(R * 1.55f));
+        return;
+    }
+    int ix0, iy0, ix1, iy1;
+    bounds(cx - R - 1, cy - R - 1, cx + R + 1, cy + R + 1, &ix0, &iy0, &ix1, &iy1);
+    float k = PICN / (2 * R);
+    for (int y = iy0; y < iy1; y++)
+        for (int x = ix0; x < ix1; x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, cv = clamp01(R + 0.5f - sqrtf(dx * dx + dy * dy));
+            if (cv <= 0) continue;
+            int r = 0, g = 0, b = 0;
+            for (int j = 0; j < 9; j++) {
+                int sx = clampi((int)((x + (j % 3 + 0.5f) / 3 - cx + R) * k), 0, PICN - 1), sy = clampi((int)((y + (j / 3 + 0.5f) / 3 - cy + R) * k), 0, PICN - 1);
+                uint32_t q = px[sy * PICN + sx];
+                r += (q >> 16) & 255; g += (q >> 8) & 255; b += q & 255;
             }
-            int n = (by1 - by0) - dpx(8);
-            float L = fminf((float)SIZES[pr->size], n * 0.27f);
-            if (pr->cover)
-                p_circle(pcx, pcy, fminf((float)COVER_RADII[pr->cover], n * 0.42f), 0,
-                         RGB(COVER_COLORS[pr->cover_color].r, COVER_COLORS[pr->cover_color].g, COVER_COLORS[pr->cover_color].b), 1);
-            p_crosshair(pcx, pcy, n, pr->style, col, L, pr->thick, pr->outline, OPACITIES[pr->opacity] / 100.0f);
-            S.glow = keep;
-            q_text(x0 + dpx(16), y0 + dpx(134), x1 - dpx(14), y0 + dpx(154), STYLE_NAMES[pr->style], F_BOLD, C_TEXT, DT_LEFT);
-            wsprintfW(sub, L"%s, %d px%s%s%s", COLORS[pr->color].name, SIZES[pr->size],
-                      pr->glow ? L", glow" : L"", pr->anim == 1 ? L", rainbow" : pr->anim == 2 ? L", pulse" : L"",
-                      pr->click_fx ? L", click" : L"");
-            q_text(x0 + dpx(16), y0 + dpx(153), x1 - dpx(14), y0 + dpx(171), sub, fitf(sub, x1 - x0 - dpx(30), F_SMALL, F_XS, F_XS), C_MUTED, DT_LEFT | DT_END_ELLIPSIS);
-        } else { /* empty: a dashed outline with a + */
-            int hvs = hov(H_PSAVE, p);
-            COLORREF dc2 = hvs ? C_ACCENT : C_DIM;
-            for (int x = bx0 + dpx(10); x < bx1 - dpx(10); x += dpx(9)) { p_fill(x, by0, x + dpx(5), by0 + 1, dc2); p_fill(x, by1 - 1, x + dpx(5), by1, dc2); }
-            for (int yy = by0 + dpx(10); yy < by1 - dpx(10); yy += dpx(9)) { p_fill(bx0, yy, bx0 + 1, yy + dpx(5), dc2); p_fill(bx1 - 1, yy, bx1, yy + dpx(5), dc2); }
-            p_line(pcx - dpf(7), pcy - dpf(6), pcx + dpf(7), pcy - dpf(6), dpf(1.8f), dc2, 1);
-            p_line(pcx, pcy - dpf(13), pcx, pcy + dpf(1), dpf(1.8f), dc2, 1);
-            q_text(bx0, (int)pcy + dpx(8), bx1, by1 - dpx(4), L"Save current crosshair here", F_XS, hvs ? C_ACCLT : C_DIM, DT_CENTER);
-            q_text(x0 + dpx(16), y0 + dpx(134), x1 - dpx(14), y0 + dpx(154), L"Empty slot", F_BOLD, C_MUTED, DT_LEFT);
-            hit(bx0, by0, bx1, by1, H_PSAVE, p);
+            blend(x, y, RGB(r / 9, g / 9, b / 9), cv);
         }
-        int b0 = y1 - dpx(48), bm = (x0 + x1) / 2;
-        if (pr->saved) {
-            draw_button(x0 + dpx(14), b0, bm - dpx(4), b0 + dpx(34), inuse ? L"Loaded" : L"Load", H_PLOAD, p, 1);
-            draw_button(bm + dpx(4), b0, x1 - dpx(14), b0 + dpx(34), L"Save here", H_PSAVE, p, 0);
-        } else draw_button(x0 + dpx(14), b0, x1 - dpx(14), b0 + dpx(34), L"Save current", H_PSAVE, p, 0);
+}
+/* asks for a picture file; 1 = picked (file: MAX_PATH) */
+static int pick_picture(HWND h, const wchar_t *title, wchar_t *file) {
+    OPENFILENAMEW of;
+    file[0] = 0;
+#ifdef CH_TEST
+    if (GetEnvironmentVariableW(L"CH_PICFILE", file, MAX_PATH)) return 1;
+#endif
+    memset(&of, 0, sizeof(of));
+    of.lStructSize = sizeof(of);
+    of.hwndOwner = h;
+    of.lpstrFilter = L"Pictures (jpg, png, bmp, gif)\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All files\0*.*\0";
+    of.lpstrFile = file;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrTitle = title;
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    g_capture = -2; /* keep the panel open while the file dialog has focus */
+    int ok = GetOpenFileNameW(&of);
+    g_capture = -1;
+    return ok;
+}
+static void prof_pic_pick(HWND h, int p) {
+    wchar_t file[MAX_PATH], m[96], nm[32];
+    int w, hh;
+    if (!pick_picture(h, L"Choose a picture for this profile", file)) return;
+    uint32_t *px = pic_load(file, PICN, PICN, 1, &w, &hh);
+    if (!px) { ui_set_status(L"Couldn't open that picture. Try a jpg or png."); return; }
+    unsigned id = (unsigned)unix_now();
+    for (int i = 0; i < NPROF; i++) if (g_prof_pic[i] == id) { id++; i = -1; }
+    if (prof_pic_save(id, px)) {
+        prof_pic_drop(p);
+        g_prof_pic[p] = id;
+        prof_write(p);
+        prof_label(p, nm);
+        wsprintfW(m, L"New picture for %s.", nm);
+        ui_set_status(m);
+    } else ui_set_status(L"Couldn't save the picture.");
+    free(px);
+}
+
+static int g_pdrag = -1, g_pdrag_moved, g_pdrag_x0, g_pdrag_y0, g_pdrag_mx, g_pdrag_my; /* dragging a profile card */
+static RECT g_pcard_r[NPROF];
+static int prof_slots(void) { /* how many cards the page shows: a spare one after the last saved */
+    int last = -1;
+    for (int p = 0; p < NPROF; p++) if (g_prof[p].saved) last = p;
+    return clampi((last + 3) & ~1, 4, NPROF);
+}
+static int prof_drop_slot(void) { /* the card nearest the mouse (not past the last saved one) */
+    int best = g_pdrag, last = 0;
+    long long bd = -1;
+    for (int p = 0; p < NPROF; p++) if (g_prof[p].saved) last = p;
+    for (int p = 0; p < prof_slots(); p++) {
+        long long dx = (g_pcard_r[p].left + g_pcard_r[p].right) / 2 - g_pdrag_mx, dy = (g_pcard_r[p].top + g_pcard_r[p].bottom) / 2 - g_pdrag_my, d = dx * dx + dy * dy * 4;
+        if (bd < 0 || d < bd) { bd = d; best = p; }
+    }
+    return best > last ? last : best;
+}
+static void prof_menu(HWND h, int p, POINT sp) { /* right-click, or the dots on its card */
+    if (p < 0 || p >= NPROF || !g_prof[p].saved) return;
+    wchar_t nm[32], m[160];
+    prof_label(p, nm);
+    HMENU mn = CreatePopupMenu();
+    AppendMenuW(mn, MF_STRING | (profile_in_use(p) ? MF_GRAYED : 0), 1, L"Use it");
+    AppendMenuW(mn, MF_STRING, 2, L"Save current crosshair here");
+    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mn, MF_STRING, 3, L"Rename...");
+    AppendMenuW(mn, MF_STRING, 4, g_prof_pic[p] ? L"Change picture..." : L"Choose a picture...");
+    if (g_prof_pic[p]) AppendMenuW(mn, MF_STRING, 5, L"Show the crosshair instead of the picture");
+    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mn, MF_STRING, 6, L"Delete...");
+    g_tip_show = 0;
+    KillTimer(h, 9);
+    ui_redraw();
+    UpdateWindow(h);
+    int cmd = TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, h, NULL);
+    DestroyMenu(mn);
+    if (cmd == 1) { if (load_profile(p)) { apply(); wsprintfW(m, L"Loaded %s.", nm); ui_set_status(m); } }
+    else if (cmd == 2) { save_profile(p); wsprintfW(m, L"Saved your current setup to %s.", nm); ui_set_status(m); }
+    else if (cmd == 3) { g_tab = TAB_PROFILES; g_cedit_prof = p; cedit_start(4, 0); }
+    else if (cmd == 4) prof_pic_pick(h, p);
+    else if (cmd == 5) { prof_pic_drop(p); prof_write(p); ui_set_status(L"Back to showing the crosshair."); }
+    else if (cmd == 6) {
+        wsprintfW(m, L"Delete \"%s\"?\n\nIts crosshair setup, name and picture are removed.", nm);
+        if (MessageBoxW(h, m, L"Delete profile", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+            prof_pic_drop(p);
+            memset(&g_prof[p], 0, sizeof(g_prof[p]));
+            g_prof_name[p][0] = 0;
+            prof_write(p);
+            wsprintfW(m, L"Deleted %s.", nm);
+            ui_set_status(m);
+        }
+    }
+    ui_redraw();
+}
+static void prof_sub(int p, int inuse, wchar_t *out) { /* the small line under a profile's name (out: 128) */
+    const Profile *pr = &g_prof[p];
+    wchar_t kt[48] = L"";
+    if (p < 3 && KB[A_PROF1 + p].vk) key_text(KB[A_PROF1 + p], kt); /* the first three have hotkeys */
+    wsprintfW(out, L"%s%s%s%s", inuse ? L"In use  \x00b7  " : L"", STYLE_NAMES[pr->style], kt[0] ? L"  \x00b7  " : L"", kt);
+}
+static void tab_profiles(int cx0, int top, int cx1) {
+    int gap = dpx(10), cols = 2, cw = (cx1 - cx0 - gap) / cols, chh1 = dpx(62), slots = prof_slots(), nsv = 0;
+    if (g_want_recent) { recent_load(); g_want_recent = 0; }
+    wchar_t t[160], sub[128];
+    for (int p = 0; p < NPROF; p++) nsv += g_prof[p].saved != 0;
+    if (nsv) wsprintfW(t, L"%d of %d saved. Click one to use it, drag to reorder. The first three can have hotkeys.", nsv, NPROF);
+    else wsprintfW(t, L"Save your crosshair here, then switch back to it in one click. Up to %d profiles.", NPROF);
+    q_text(cx0, top, cx1, top + dpx(18), t, fitf(t, cx1 - cx0, F_SMALL, F_XS, F_XS), C_DIM, DT_LEFT);
+    top += dpx(26);
+    int drop = g_pdrag >= 0 && g_pdrag_moved ? prof_drop_slot() : -1;
+    for (int p = 0; p < slots; p++) {
+        Profile *pr = &g_prof[p];
+        int x0 = cx0 + (p % cols) * (cw + gap), y0 = top + (p / cols) * (chh1 + gap), x1 = x0 + cw, y1 = y0 + chh1;
+        int inuse = pr->saved && profile_in_use(p), hv = (hov(H_PCARD, p) || hov(H_PMENU, p) || hov(H_PSAVE, p)) && g_pdrag < 0;
+        float acx = x0 + dpf(36), acy = (y0 + y1) / 2.0f, R = dpf(21);
+        SetRect(&g_pcard_r[p], x0, y0, x1, y1);
+        if (!pr->saved) { /* empty: a dashed circle with a + */
+            COLORREF dc2 = hv ? C_ACCENT : C_DIM;
+            p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(12), 0, hv ? C_HOVER : C_CARD, hv ? 0.9f : 0.45f);
+            p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(12), 1, drop == p ? C_ACCENT : C_BORDER, drop == p ? 1 : 0.7f);
+            for (int k = 0; k < 14; k++) p_arc(acx, acy, R - dpf(1), dpf(1.5f), k * 0.4488f, 0.26f, dc2, 1);
+            p_line(acx - dpf(6), acy, acx + dpf(6), acy, dpf(1.8f), dc2, 1);
+            p_line(acx, acy - dpf(6), acx, acy + dpf(6), dpf(1.8f), dc2, 1);
+            q_text(x0 + dpx(68), y0 + dpx(11), x1 - dpx(10), y0 + dpx(32), L"Empty slot", F_BOLD, C_MUTED, DT_LEFT);
+            q_text(x0 + dpx(68), y0 + dpx(31), x1 - dpx(10), y0 + dpx(50), L"Save current crosshair here", F_SMALL, hv ? C_ACCLT : C_DIM, DT_LEFT | DT_END_ELLIPSIS);
+            hit(x0, y0, x1, y1, H_PCARD, p);
+            continue;
+        }
+        float fade = g_pdrag == p && g_pdrag_moved ? 0.35f : 1;
+        p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(12), 0, hv ? C_HOVER : C_CARD, fade);
+        p_rrect((float)x0, (float)y0, (float)x1, (float)y1, dpf(12), inuse || drop == p ? dpf(1.5f) : 1, inuse || drop == p ? C_ACCENT : C_BORDER, 1);
+        hit(x0, y0, x1, y1, H_PCARD, p);
+        if (fade < 1) continue; /* it's under the mouse right now */
+        if (hv) for (int k = 0; k < 6; k++) p_circle(x0 + dpf(6) + (k % 2) * dpf(4), acy + (k / 2 - 1) * dpf(5), dpf(1.1f), 0, C_MUTED, 1); /* grip */
+        prof_avatar(p, acx, acy, R, lerpc(C_CARD, C_TEXT, 0.07f));
+        if (inuse) {
+            p_circle(acx + R * 0.72f, acy + R * 0.72f, dpf(6.5f), 0, C_CARD, 1);
+            p_circle(acx + R * 0.72f, acy + R * 0.72f, dpf(4.6f), 0, RGB(52, 199, 89), 1);
+        }
+        int mx0 = x1 - dpx(36), mx1 = x1 - dpx(8), my0 = (y0 + y1) / 2 - dpx(14), my1 = my0 + dpx(28), hm = hov(H_PMENU, p);
+        int ed = g_cedit == 4 && g_cedit_prof == p, sb = hv && !inuse && !ed, tx = x0 + dpx(68), tr = (sb ? mx0 - dpx(88) : mx0) - dpx(6);
+        if (ed) { /* typing its name */
+            float fy0 = y0 + dpf(8), fy1 = y0 + dpf(34);
+            p_rrect(tx - dpf(6), fy0, (float)tr, fy1, dpf(7), 0, lerpc(C_BG, C_CARD, 0.5f), 1);
+            p_rrect(tx - dpf(6), fy0, (float)tr, fy1, dpf(7), 1, C_ACCENT, 1);
+            int nw = text_w(F_BOLD, g_cedit_buf);
+            if (g_cedit_fresh && g_cedit_buf[0]) p_rrect((float)(tx - dpx(2)), fy0 + dpf(4), fminf((float)(tx + nw + dpx(2)), (float)tr - dpf(4)), fy1 - dpf(4), dpf(3), 0, lerpc(C_CARD, C_ACCENT, 0.45f), 1);
+            if (g_cedit_buf[0]) q_text(tx, (int)fy0, tr - dpx(4), (int)fy1, g_cedit_buf, F_BOLD, C_TEXT, DT_LEFT);
+            else q_text(tx, (int)fy0, tr - dpx(4), (int)fy1, L"Name this profile", F_SMALL, C_DIM, DT_LEFT);
+            if ((GetTickCount() / 500) % 2 == 0 && tx + nw + dpx(2) < tr - dpx(4)) p_fill(tx + nw + dpx(1), (int)fy0 + dpx(6), tx + nw + dpx(2) + 1, (int)fy1 - dpx(6), C_ACCENT);
+            g_anim_until = GetTickCount() + 600;
+            hit(tx - dpx(6), (int)fy0, tr, (int)fy1, H_TEDIT, 4);
+        } else {
+            prof_label(p, t);
+            q_text(tx, y0 + dpx(11), tr, y0 + dpx(32), t, F_BOLD, C_TEXT, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        prof_sub(p, inuse, sub);
+        if (ed) wcscpy(sub, L"Enter to keep it");
+        q_text(tx, y0 + dpx(ed ? 36 : 31), tr, y0 + dpx(ed ? 54 : 50), sub, fitf(sub, tr - tx, F_SMALL, F_XS, F_XS), inuse ? C_ACCLT : C_MUTED, DT_LEFT | DT_END_ELLIPSIS);
+        if (sb) draw_button(mx0 - dpx(86), my0, mx0 - dpx(4), my1, L"Save here", H_PSAVE, p, 0);
+        if (hm) p_rrect((float)mx0, (float)my0, (float)mx1, (float)my1, dpf(8), 0, lerpc(C_HOVER, C_TEXT, 0.10f), 1);
+        for (int k = -1; k <= 1; k++) p_circle((mx0 + mx1) / 2.0f + k * dpf(5), (my0 + my1) / 2.0f, dpf(1.6f), 0, hm ? C_TEXT : C_MUTED, 1);
+        hit(mx0, my0, mx1, my1, H_PMENU, p);
+    }
+    int ch = (slots / cols) * (chh1 + gap);
+    if (g_pdrag >= 0 && g_pdrag_moved) { /* the one you're dragging, under the mouse */
+        float gx = (float)(g_pdrag_mx - g_pdrag_x0) + g_pcard_r[g_pdrag].left, gy = (float)(g_pdrag_my - g_pdrag_y0) + g_pcard_r[g_pdrag].top;
+        flush_text(g_paint_dc);
+        g_ntq = 0;
+        GdiFlush();
+        p_soft_rrect(gx, gy + dpf(4), gx + cw, gy + chh1 + dpf(6), dpf(12), dpf(12), RGB(0, 0, 0), 0.35f);
+        p_rrect(gx, gy, gx + cw, gy + chh1, dpf(12), 0, C_HOVER, 1);
+        p_rrect(gx, gy, gx + cw, gy + chh1, dpf(12), dpf(1.5f), C_ACCENT, 1);
+        prof_avatar(g_pdrag, gx + dpf(36), gy + chh1 / 2.0f, dpf(21), lerpc(C_CARD, C_TEXT, 0.07f));
+        prof_label(g_pdrag, t);
+        prof_sub(g_pdrag, 0, sub);
+        q_text((int)gx + dpx(68), (int)gy + dpx(11), (int)gx + cw - dpx(10), (int)gy + dpx(32), t, F_BOLD, C_TEXT, DT_LEFT | DT_END_ELLIPSIS);
+        q_text((int)gx + dpx(68), (int)gy + dpx(31), (int)gx + cw - dpx(10), (int)gy + dpx(50), sub, F_SMALL, C_MUTED, DT_LEFT | DT_END_ELLIPSIS);
     }
     { /* share codes */
-        int y = top + ch + dpx(14);
+        int y = top + ch + dpx(4);
         wchar_t code[32], sub2[96];
         xh_code(code);
         wsprintfW(sub2, L"Your code: %s", code);
@@ -12836,12 +14483,13 @@ static void tab_profiles(int cx0, int top, int cx1) {
         draw_button(cx1 - dpx(150), y + dpx(14), cx1 - dpx(16), y + dpx(50), L"Paste code", H_BUTTON, B_PASTECODE, 0);
     }
     { /* recent codes: one click to switch back to a friend's crosshair */
-        int y = top + ch + dpx(92);
+        int y = top + ch + dpx(82);
         q_text_ex(cx0 + dpx(2), y, cx1, y + dpx(18), L"Recent codes", F_SMALL, C_DIM, DT_LEFT, 0);
         y += dpx(22);
         int cg = dpx(8), cols = 5, chw = (cx1 - cx0 - cg * (cols - 1)) / cols, chh = dpx(46);
         wchar_t cur[32];
         xh_code(cur);
+        g_page_end = y + (g_nrecent > cols ? (g_nrecent + cols - 1) / cols : 1) * (chh + cg);
         if (!g_nrecent) {
             p_rrect((float)cx0, (float)y, (float)cx1, (float)(y + chh), dpf(10), 0, C_CARD, 0.6f);
             p_rrect((float)cx0, (float)y, (float)cx1, (float)(y + chh), dpf(10), 1, C_BORDER, 1);
@@ -13048,7 +14696,7 @@ static void tab_theme(int cx0, int top, int cx1) {
     else if (g_theme_page < 0) g_theme_page = theme_special(S.theme) ? 1 : 0;
     int shown = 0;
     for (int o = 0; o < NTHEMES; o++) shown += theme_on_page(THEME_ORDER[o]);
-    int cols = shown > 21 ? 8 : 7, gap = dpx(8), tw = (cx1 - cx0 - gap * (cols - 1)) / cols, th = dpx(98);
+    int gap = dpx(8), cols = clampi((cx1 - cx0 + gap) / (dpx(104) + gap), 7, 14), tw = (cx1 - cx0 - gap * (cols - 1)) / cols, th = dpx(98);
     g_theme_cols = cols;
     g_theme_shown = shown;
     for (int o = 0, slot = -1; o < NTHEMES; o++) { /* presets + Custom */
@@ -13058,6 +14706,12 @@ static void tab_theme(int cx0, int top, int cx1) {
         if (slot < 64) g_theme_slot[slot] = i;
         int x = cx0 + (slot % cols) * (tw + gap), y = top + (slot / cols) * (th + gap);
         if (slot == g_theme_focus) { /* picked with the arrow keys */
+            static int lf = -1;
+            if (lf != slot) { /* moved: scroll it into view */
+                int up = g_clip.top + dpx(14) - y, dn = y + th + dpx(8) - g_clip.bottom;
+                if (up > 0 || dn > 0) { g_pgs[TAB_THEME] += up > 0 ? -up : dn; if (g_pgs[TAB_THEME] < 0) g_pgs[TAB_THEME] = 0; g_anim_until = GetTickCount() + 60; }
+            }
+            lf = slot;
             p_rrect((float)(x - dpx(4)), (float)(y - dpx(4)), (float)(x + tw + dpx(4)), (float)(y + th + dpx(4)), dpf(15), dpf(2), C_TEXT, 0.9f);
         }
         int sel = i == S.theme, h = hov(H_THEME, i);
@@ -13070,6 +14724,7 @@ static void tab_theme(int cx0, int top, int cx1) {
         q_text(x + dpx(8), y + dpx(64), x + tw - dpx(4), y + dpx(82), tt.name, fitf(tt.name, tw - dpx(12), F_BOLD, F_SMALL, F_XS), sel ? C_ACCLT : C_TEXT, DT_LEFT | DT_END_ELLIPSIS);
         if (sel) q_text(x + dpx(8), y + dpx(80), x + tw - dpx(4), y + dpx(96), L"In use", F_SMALL, C_ACCLT, DT_LEFT);
         else if (theme_tester_only(i)) q_text(x + dpx(8), y + dpx(80), x + tw - dpx(4), y + dpx(96), L"Testers only", F_SMALL, C_MUTED, DT_LEFT);
+        else if (i == TH_CUSTOM) q_text(x + dpx(8), y + dpx(80), x + tw - dpx(4), y + dpx(96), g_cust_pic ? L"Your picture" : L"Yours", F_SMALL, C_MUTED, DT_LEFT);
         else if (theme_owner_only(i)) q_text(x + dpx(8), y + dpx(80), x + tw - dpx(4), y + dpx(96), L"Owner", F_SMALL, (theme_is_light() ? RGB(160, 110, 0) : C_GOLD), DT_LEFT);
         if (sel) {
             float bx = (float)(x + tw - dpx(18)), by = (float)(y + dpx(18));
@@ -13080,22 +14735,20 @@ static void tab_theme(int cx0, int top, int cx1) {
         hit(x, y, x + tw, y + th, H_THEME, i);
     }
     int y = top + ((shown + cols - 1) / cols) * (th + gap) - dpx(2);
-    {
-        setting_row(cx0, y, cx1, dpx(300), L"Custom colors", L"Accent and background", 0, 0);
+    { /* seasonal themes: on by themselves when their time comes */
+        int key, now = season_now(&key), on = g_season_on && now >= 0 && S.theme == now && ini_get(L"season_theme", -1) == now;
+        wchar_t sub2[160];
+        if (on) { /* wearing it now: until when, and what comes back */
+            int prev = ini_get(L"season_prev", TH_LAUNCHER);
+            Theme pt;
+            theme_get(prev >= 0 && prev < NTHEMES ? prev : TH_LAUNCHER, &pt);
+            wsprintfW(sub2, L"On until the end of %s, then back to %s", now == TH_WINTER ? L"February" : now == TH_HALLOWEEN ? L"October" : L"August", pt.name);
+        } else wcscpy(sub2, L"By date: Winter Dec\x2013" L"Feb, Summer Jun\x2013" L"Aug, Halloween in October");
+        hit(cx0, y, cx1, y + dpx(64), H_TOGGLE, T_SEASON);
+        setting_row(cx0, y, cx1, dpx(90), L"Seasonal themes", sub2, H_TOGGLE, T_SEASON);
+        draw_toggle(cx1 - dpx(18), y + dpx(32), g_season_on, H_TOGGLE, T_SEASON);
+        y += dpx(70);
     }
-    static const wchar_t *LBL[2] = {L"Accent", L"Background"};
-    COLORREF sw[2] = {g_cust_accent, g_cust_bg};
-    for (int k = 0; k < 2; k++) {
-        int bx0 = cx1 - dpx(290) + k * dpx(140), bx1 = bx0 + dpx(130), by0 = y + dpx(14), by1 = y + dpx(50);
-        int hv = hov(H_THPICK, k);
-        p_rrect((float)bx0, (float)by0, (float)bx1, (float)by1, dpf(9), 0, hv ? C_HOVER : C_BG, 1);
-        p_rrect((float)bx0, (float)by0, (float)bx1, (float)by1, dpf(9), 1, C_BORDER, 1);
-        p_circle((float)(bx0 + dpx(20)), (by0 + by1) / 2.0f, dpf(9), 0, sw[k], 1);
-        p_circle((float)(bx0 + dpx(20)), (by0 + by1) / 2.0f, dpf(9), 1, C_TEXT, 0.25f);
-        q_text(bx0 + dpx(36), by0, bx1 - dpx(6), by1, LBL[k], F_BOLD, C_TEXT, DT_LEFT);
-        hit(bx0, by0, bx1, by1, H_THPICK, k);
-    }
-    y += dpx(70);
     hit(cx0, y, cx1 - dpx(S.theme == TH_CRIMINAL ? 510 : 320), y + dpx(64), H_TOGGLE, T_SPLASH);
     if (S.theme == TH_CRIMINAL) {
         static const wchar_t *CI[] = {L"Ranks", L"Wanted"};
@@ -13123,6 +14776,65 @@ static void tab_theme(int cx0, int top, int cx1) {
         draw_button(cx1 - dpx(222), by0, cx1 - dpx(70), by1, g_music[0] ? L"Change song..." : L"Choose song...", H_MUSIC, 0, g_music[0] ? 0 : 1);
         if (g_music[0]) draw_button(cx1 - dpx(62), by0, cx1 - dpx(16), by1, L"Off", H_MUSIC, 3, 2); /* turn off */
     }
+    g_page_end = y + dpx(64);
+}
+/* ---- My theme: your own picture, blur and colors ---- */
+static void tab_mytheme(int cx0, int top, int cx1) {
+    int y = top, pw = dpx(300), ph = dpx(188), on = S.theme == TH_CUSTOM, pic = g_cust_pic && tpic_ready();
+    p_rrect((float)(cx0 - dpx(1)), (float)(y - dpx(1)), (float)(cx0 + pw + dpx(1)), (float)(y + ph + dpx(1)), dpf(6), 0, C_BORDER, 1);
+    theme_mini(TH_CUSTOM, cx0, y, cx0 + pw, y + ph);
+    { /* beside the preview: what this is, and use it */
+        int tx = cx0 + pw + dpx(22);
+        q_text(tx, y + dpx(6), cx1, y + dpx(32), L"My theme", F_TITLE, C_TEXT, DT_LEFT);
+        q_text(tx, y + dpx(36), cx1, y + dpx(96), L"Put your own picture behind the panel and pick colors to go with it.", F_SMALL, C_MUTED, DT_LEFT | DT_WORDBREAK);
+        if (on) {
+            p_circle(tx + dpf(8), y + dpf(122), dpf(8), 0, C_ACCENT, 1);
+            p_line(tx + dpf(4.6f), y + dpf(122), tx + dpf(7), y + dpf(124.6f), dpf(1.5f), C_ONACC, 1);
+            p_line(tx + dpf(7), y + dpf(124.6f), tx + dpf(11.4f), y + dpf(119.6f), dpf(1.5f), C_ONACC, 1);
+            q_text(tx + dpx(24), y + dpx(110), cx1, y + dpx(134), L"In use", F_BOLD, C_ACCLT, DT_LEFT);
+        } else draw_button(tx, y + dpx(104), tx + dpx(150), y + dpx(140), L"Use this theme", H_THEME, TH_CUSTOM, pic);
+        if (pic) draw_button(tx, y + dpx(150), tx + dpx(210), y + dpx(186), L"Match colors to the picture", H_TPIC, 2, 0);
+    }
+    y += ph + dpx(14);
+    {
+        wchar_t sub[130];
+        if (!g_cust_pic) wcscpy(sub, L"None: a plain background");
+        else if (!pic) wcscpy(sub, L"The picture can't be opened. Choose it again");
+        else lstrcpynW(sub, g_cust_picname[0] ? g_cust_picname : L"Your picture", 100);
+        setting_row(cx0, y, cx1, dpx(g_cust_pic ? 260 : 190), L"Background picture", sub, 0, 0);
+        if (g_cust_pic) draw_button(cx1 - dpx(96), y + dpx(14), cx1 - dpx(16), y + dpx(50), L"Remove", H_TPIC, 1, 2);
+        draw_button(cx1 - dpx(g_cust_pic ? 250 : 170), y + dpx(14), cx1 - dpx(g_cust_pic ? 104 : 16), y + dpx(50), g_cust_pic ? L"Change picture..." : L"Choose picture...", H_TPIC, 0, g_cust_pic ? 0 : 1);
+        y += dpx(74);
+    }
+    if (pic) { /* only matter with a picture */
+        wchar_t v[24];
+        int g = dpx(34), w = (cx1 - cx0 - dpx(36) - g) / 2, x0 = cx0 + dpx(18);
+        if (g_cust_blur) wsprintfW(v, L"%d", g_cust_blur); else wcscpy(v, L"Off");
+        draw_slider(x0, x0 + w, y, L"Blur", v, g_cust_blur, 11, SL_TBLUR);
+        wsprintfW(v, L"%d%%", g_cust_str * 10);
+        draw_slider(x0 + w + g, x0 + 2 * w + g, y, L"Picture strength", v, g_cust_str - 1, 10, SL_TSTR);
+        y += dpx(66);
+    }
+    { /* the three colors */
+        static const wchar_t *LBL[3] = {L"Accent", L"Second", L"Background"};
+        Theme tt;
+        theme_get(TH_CUSTOM, &tt);
+        COLORREF sw[3] = {g_cust_accent, tt.accent2, g_cust_bg};
+        setting_row(cx0, y, cx1, dpx(420), L"Custom colors", L"Text color follows by itself", 0, 0);
+        int bw = dpx(128), bx1 = cx1 - dpx(16);
+        for (int k = 2; k >= 0; k--) {
+            int bx0 = bx1 - bw, by0 = y + dpx(14), by1 = y + dpx(50), hv = hov(H_THPICK, k);
+            p_rrect((float)bx0, (float)by0, (float)bx1, (float)by1, dpf(9), 0, hv ? C_HOVER : C_BG, 1);
+            p_rrect((float)bx0, (float)by0, (float)bx1, (float)by1, dpf(9), 1, C_BORDER, 1);
+            p_circle((float)(bx0 + dpx(20)), (by0 + by1) / 2.0f, dpf(9), 0, sw[k], 1);
+            p_circle((float)(bx0 + dpx(20)), (by0 + by1) / 2.0f, dpf(9), 1, C_TEXT, 0.25f);
+            q_text(bx0 + dpx(36), by0, bx1 - dpx(6), by1, LBL[k], fitf(LBL[k], bw - dpx(44), F_BOLD, F_SMALL, F_XS), C_TEXT, DT_LEFT);
+            hit(bx0, by0, bx1, by1, H_THPICK, k);
+            bx1 = bx0 - dpx(8);
+        }
+        y += dpx(70);
+    }
+    g_page_end = y;
 }
 
 static int refresh_rate(void);
@@ -13285,7 +14997,8 @@ static wchar_t *debug_info_text(void) {
 static int pc_only_key(const wchar_t *k) { /* things that belong to this PC, not to the player's setup */
     static const wchar_t *K[] = {L"report_id", L"was_tester", L"tester_ok", L"news_seen", L"news_dismissed", L"stats_day", L"stats_ver",
                                  L"skip_update", L"tour_done", L"nudge_v", L"retired_flags_cleaned", L"last_tab", L"music_path",
-                                 L"startup_ms", L"startup_avg", L"tester_invite"};
+                                 L"startup_ms", L"startup_avg", L"tester_invite", L"theme_pic", L"theme_pic_name",
+                                 L"season_done", L"season_theme", L"season_prev"};
     for (int i = 0; i < (int)(sizeof(K) / sizeof(K[0])); i++) if (!_wcsicmp(k, K[i])) return 1;
     return 0;
 }
@@ -13685,23 +15398,57 @@ static POINT g_rsz_p0;     /* cursor when the drag started */
 static void tab_panel(int cx0, int top, int cx1) {
     int y = top, step = dpx(66);
     { /* accent color */
-        setting_row(cx0, y, cx1, dpx(400), L"Accent color", g_accent ? L"Used with every theme" : L"Each theme's own", 0, 0);
-        for (int k = 0; k < 9; k++) {
-            float sx = cx1 - dpf(24) - (8 - k) * dpf(38), sy = y + dpf(32);
-            int sel = g_accent == k, hv = hov(H_ACCENT, k);
-            COLORREF c = k ? ACCENTS[k] : 0;
-            if (sel || hv) p_circle(sx, sy, dpf(15), dpf(2), sel ? C_TEXT : C_MUTED, 1);
-            if (k) p_circle(sx, sy, dpf(11), 0, c, 1);
-            else { /* theme's own: half its accent, half its background */
-                Theme tt;
-                theme_get(S.theme, &tt);
-                p_circle(sx, sy, dpf(11), 0, tt.accent, 1);
-                p_arc(sx, sy, dpf(5.5f), dpf(11), 1.5708f, 3.14159f, tt.bg, 1);
-                p_circle(sx, sy, dpf(11), dpf(1), C_BORDER, 1);
+        int cur = acc_for(S.theme);
+        wchar_t sub[96];
+        if (g_hk == H_ACCENT && g_hv >= 0 && g_hv < ACC_N && g_hv != cur) wsprintfW(sub, L"Trying %s. Click to keep it", ACCENT_NAMES[g_hv]);
+        else if (g_acc_per) wsprintfW(sub, L"%s for %s", cur ? ACCENT_NAMES[cur] : L"Its own accent", g_th.name);
+        else if (cur) wsprintfW(sub, L"%s, with every theme", ACCENT_NAMES[cur]);
+        else wcscpy(sub, L"Each theme's own");
+        for (int row = 0; row < 2; row++) {
+            int k0 = row ? ACC_SHIFT0 : 0, k1 = row ? ACC_N : ACC_SHIFT0;
+            if (row == 0) setting_row(cx0, y, cx1, dpx(410), L"Accent color", sub, 0, 0);
+            else setting_row(cx0, y, cx1, dpx(420), L"Color-changing accent", g_calm ? L"Stands still while Reduce motion is on" : L"Slowly drifts through its colors", 0, 0);
+            float right = row ? cx1 - dpf(222) : cx1 - dpf(22);
+            for (int k = k0; k < k1; k++) {
+                float sx = right - (k1 - 1 - k) * dpf(34), sy = y + dpf(32);
+                int sel = cur == k, hv = hov(H_ACCENT, k);
+                if (sel || hv) p_circle(sx, sy, dpf(15), dpf(2), sel ? C_TEXT : C_MUTED, 1);
+                if (k == 0) { /* theme's own: half its accent, half its background */
+                    Theme tt;
+                    theme_get(S.theme, &tt);
+                    p_circle(sx, sy, dpf(11), 0, tt.accent, 1);
+                    p_arc(sx, sy, dpf(5.5f), dpf(11), 1.5708f, 3.14159f, tt.bg, 1);
+                    p_circle(sx, sy, dpf(11), dpf(1), C_BORDER, 1);
+                } else if (k >= ACC_SHIFT0) { /* a ring of its colors around where it is now */
+                    int i = k - ACC_SHIFT0, n = SHIFT_N[i];
+                    for (int j = 0; j < n; j++) p_arc(sx, sy, dpf(8.4f), dpf(5.2f), -1.5708f + j * 6.2832f / n, 6.2832f / n + 0.04f, SHIFT_STOPS[i][j], 1);
+                    p_circle(sx, sy, dpf(5.2f), 0, shift_color(i, GetTickCount()), 1);
+                } else {
+                    COLORREF c = accent_color(k), ink = luma(c) > 150 ? RGB(18, 18, 22) : RGB(255, 255, 255);
+                    p_circle(sx, sy, dpf(11), 0, c, 1);
+                    if (k == ACC_CUSTOM) { /* a plus: pick any color */
+                        p_line(sx - dpf(4.5f), sy, sx + dpf(4.5f), sy, dpf(1.8f), ink, 1);
+                        p_line(sx, sy - dpf(4.5f), sx, sy + dpf(4.5f), dpf(1.8f), ink, 1);
+                    } else if (k == ACC_MATCH) { /* a little crosshair */
+                        p_circle(sx, sy, dpf(4.5f), dpf(1.4f), ink, 1);
+                        p_line(sx - dpf(7.5f), sy, sx - dpf(2.5f), sy, dpf(1.4f), ink, 1);
+                        p_line(sx + dpf(2.5f), sy, sx + dpf(7.5f), sy, dpf(1.4f), ink, 1);
+                        p_line(sx, sy - dpf(7.5f), sx, sy - dpf(2.5f), dpf(1.4f), ink, 1);
+                        p_line(sx, sy + dpf(2.5f), sx, sy + dpf(7.5f), dpf(1.4f), ink, 1);
+                    }
+                }
+                hit((int)(sx - dpf(16)), (int)(sy - dpf(16)), (int)(sx + dpf(16)), (int)(sy + dpf(16)), H_ACCENT, k);
+                tip_row((int)(sx - dpf(16)), (int)(sy - dpf(16)), (int)(sx + dpf(16)), (int)(sy + dpf(16)), ACCENT_NAMES[k]);
             }
-            hit((int)(sx - dpf(16)), (int)(sy - dpf(16)), (int)(sx + dpf(16)), (int)(sy + dpf(16)), H_ACCENT, k);
-            tip_row((int)(sx - dpf(16)), (int)(sy - dpf(16)), (int)(sx + dpf(16)), (int)(sy + dpf(16)), ACCENT_NAMES[k]);
+            if (row) {
+                static const wchar_t *SP[3] = {L"Slow", L"Medium", L"Fast"};
+                draw_segmented(cx1 - dpx(196), y + dpx(15), cx1 - dpx(4), y + dpx(49), SP, 3, g_acc_speed, H_ACCSPEED);
+            }
+            y += step;
         }
+        hit(cx0, y, cx1, y + dpx(64), H_TOGGLE, T_ACCPER);
+        setting_row(cx0, y, cx1, dpx(90), L"An accent for each theme", g_acc_per ? L"Each theme keeps the accent you pick while it's on" : L"Off: one accent for every theme", H_TOGGLE, T_ACCPER);
+        draw_toggle(cx1 - dpx(18), y + dpx(32), g_acc_per, H_TOGGLE, T_ACCPER);
         y += step;
     }
     struct { const wchar_t *t, *on, *off; int *v, id; } R[] = {
@@ -13742,6 +15489,7 @@ static void tab_panel(int cx0, int top, int cx1) {
         if (cx0 + dpx(424) + bw <= cx1) draw_button(cx0 + dpx(424), y, cx0 + dpx(424) + bw, y + dpx(40), t, H_BUTTON, B_RESETSIZE, 0);
         else draw_button(cx0 + dpx(424), y, cx1, y + dpx(40), L"Reset size", H_BUTTON, B_RESETSIZE, 0);
     }
+    g_page_end = y + dpx(44);
 }
 
 static void tab_updates(int cx0, int top, int cx1, int bottom) {
@@ -13759,6 +15507,16 @@ static void tab_updates(int cx0, int top, int cx1, int bottom) {
         wchar_t sub[64];
         int n = ach_count(), r = dpx(13), gap = dpx(6), bw = NACH * (2 * r + gap) - gap;
         wsprintfW(sub, n == NACH ? L"All %d unlocked!" : L"%d of %d unlocked. Hover one to see how", n, NACH);
+        if (g_hk == H_ACH && g_hv >= 0 && g_hv < NACH) { /* the one you point at: how, and how far along */
+            int i = g_hv, have = -1, need = 0;
+            if (i == AC_COLLECT) { have = bitcount((unsigned)ini_get(L"ach_styles", 0)) + bitcount((unsigned)ini_get(L"ach_styles2", 0)); need = 10; }
+            else if (i == AC_THEMES) { have = bitcount((unsigned)ini_get(L"ach_themes", 0)); need = 5; }
+            else if (i == AC_REGULAR) { have = ini_get(L"ach_days", 0); need = 7; }
+            if ((g_ach >> i) & 1) _snwprintf(sub, 64, L"%s: unlocked!", ACH[i].name);
+            else if (have >= 0) _snwprintf(sub, 64, L"%s: %d of %d so far", ACH[i].name, have < need ? have : need, need);
+            else _snwprintf(sub, 64, L"%s: %s", ACH[i].name, ACH[i].how);
+            sub[63] = 0;
+        }
         setting_row(cx0, y + dpx(140), cx1, bw + dpx(8), L"Achievements", sub, 0, 0);
         int bx = cx1 - bw, cy = y + dpx(140) + dpx(32);
         for (int i = 0; i < NACH; i++) {
@@ -13769,8 +15527,9 @@ static void tab_updates(int cx0, int top, int cx1, int bottom) {
                 p_circle(cx, (float)cy, (float)r, 0, C_ACCENT, 1);
                 p_circle(cx, (float)cy, r - dpf(2.5f), dpf(1), C_ONACC, 0.35f);
             } else p_circle(cx, (float)cy, (float)r, dpf(1.2f), C_BORDER, 1);
+            if (hov(H_ACH, i)) p_circle(cx, (float)cy, r + dpf(2.5f), dpf(1.5f), on ? C_ACCLT : C_MUTED, 1);
             q_text((int)(cx - r), cy - r, (int)(cx + r), cy + r, l, F_BOLD, on ? C_ONACC : C_DIM, DT_CENTER);
-            tip_row((int)(cx - r), cy - r, (int)(cx + r), cy + r, ACH[i].name);
+            hit((int)(cx - r), cy - r, (int)(cx + r), cy + r, H_ACH, i);
         }
     }
     { /* this version, debug info, and the way to the Updates page */
@@ -14026,7 +15785,11 @@ static void prof_crosshair(const Profile *pr, float cx, float cy, int n) {
     int keep = S.glow, col = pr->color;
     S.glow = pr->glow;
     if (col == CUSTOM_COLOR) { g_dyn_r = (BYTE)(pr->custom >> 16); g_dyn_g = (BYTE)(pr->custom >> 8); g_dyn_b = (BYTE)pr->custom; col = -1; }
+    if (pr->grad) { g_grad_on = pr->grad; g_grad_r = COLORS[pr->grad_color].r; g_grad_g = COLORS[pr->grad_color].g; g_grad_b = COLORS[pr->grad_color].b; g_grad_dir = pr->grad_dir; }
+    if (pr->motion >= 2) g_rot = pr->motion == 3 ? -0.35f : 0.35f; /* a spinning one, tilted a little */
     p_crosshair(cx, cy, n, pr->style, col, fminf((float)SIZES[pr->size], n * 0.3f), pr->thick, pr->outline, OPACITIES[pr->opacity] / 100.0f);
+    g_grad_on = 0;
+    g_rot = 0;
     S.glow = keep;
 }
 /* this build's release notes (embedded), for the News panel */
@@ -14130,6 +15893,8 @@ static void ui_paint(HWND h) {
         } else ph = -1;
     }
     if (peek >= 0) theme_set(peek);
+    int acc_peek = (g_peek_on && g_tab == TAB_PANEL && g_hk == H_ACCENT && g_hv >= 0 && g_hv < ACC_N && !g_popup) ? g_hv : -1;
+    if (peek < 0) accent_apply(acc_peek >= 0 ? acc_peek : acc_for(S.theme)); /* hover preview, and accents that change */
     /* ---- launcher layout: top bar with page pills, content card on the left,
        preview / news panel on the right, status bar at the bottom ---- */
     int HB = dpx(UI_HEAD), FB = dpx(UI_FOOT), SP = dpx(SIDE_W), M = dpx(12), G = dpx(10);
@@ -14172,7 +15937,8 @@ static void ui_paint(HWND h) {
     COLORREF AMBER = light ? RGB(168, 98, 0) : RGB(242, 172, 64);
     int mx0 = M, mx1 = W - M - SP - G, my0 = HB, my1 = H - FB; /* content card */
     SetRect(&g_content_r, mx0 + dpx(12), my0 + dpx(54), mx1 - dpx(12), my1 - dpx(12));
-    if (g_tab != TAB_COLOR && g_cedit != 3) g_cedit = 0;
+    if (g_cedit == 4) { if (g_tab != TAB_PROFILES) cedit_commit(1); }
+    else if (g_tab != TAB_COLOR && g_cedit != 3) g_cedit = 0;
     if (g_cedit == 3 && g_side != 1) cedit_commit(1);
     int sx0 = W - M - SP, sx1 = W - M;                         /* side panel */
     /* the theme's art behind the whole window: frosted (blurred, tinted) in the bars, faint in the cards */
@@ -14181,13 +15947,15 @@ static void ui_paint(HWND h) {
          the side panel column gets the theme's glow and the art's edge, softly */
         int ax1 = mx1 + dpx(40) < W ? mx1 + dpx(40) : W;
         int ay1 = my1 + dpx(16) < H ? my1 + dpx(16) : H; /* scenes at the bottom edge end in the card, not under the bottom bar */
+        int photo = g_th.deco == DECO_PHOTO;
+        if (photo) { ax1 = W; ay1 = H; } /* your own picture fills the whole window */
         ui_deco(0, 0, ax1, ay1);
         RECT oc = g_clip;
         SetRect(&g_clip, mx1, 0, W, H);
         IntersectRect(&g_clip, &g_clip, &oc);
-        for (int x = mx1; x < ax1; x++) /* fade the art's right edge into the side column */
+        if (!photo) for (int x = mx1; x < ax1; x++) /* fade the art's right edge into the side column */
             for (int y = 0; y < H; y++) blend(x, y, C_BG, (float)(x - mx1) / (ax1 - mx1));
-        if (g_th.deco != DECO_PLAIN) {
+        if (g_th.deco != DECO_PLAIN && !photo) {
             p_glow((float)(W - dpx(40)), (float)-dpx(40), dpf(300), C_ACCENT, light ? 0.10f : 0.13f);
             p_glow((float)(W - dpx(120)), (float)(H + dpx(40)), dpf(260), C_ACC2, light ? 0.06f : 0.08f);
         }
@@ -14205,7 +15973,7 @@ static void ui_paint(HWND h) {
         int ix0 = mx0, iy0 = my0, ix1 = mx1, iy1 = my1;
         COLORREF under = lerpc(C_BG, FRAME, 0.84f);
         float ca = g_th.deco == DECO_PLAIN || g_th.deco == DECO_TERMINAL ? 0.72f /* plain, or busy text art: keep it calm under the rows */
-                   : g_th.deco == DECO_RAIN ? 0.62f : deco_animated(g_th.deco) ? (light ? 0.50f : 0.56f) : 0.42f; /* the content card: the theme's scene shows through (the still ones are fainter, so less on top) */
+                   : g_th.deco == DECO_RAIN ? 0.62f : g_th.deco == DECO_PHOTO ? 0.52f : g_th.deco == DECO_SUMMER ? 0.74f : deco_animated(g_th.deco) ? (light ? 0.50f : 0.56f) : 0.42f; /* the content card: the theme's scene shows through (the still ones are fainter, so less on top) */
         p_fill_a(ix0 + dpx(10), iy0, ix1 - dpx(10), iy1, C_BG, ca);
         p_fill_a(ix0, iy0 + dpx(10), ix0 + dpx(10), iy1 - dpx(10), C_BG, ca);
         p_fill_a(ix1 - dpx(10), iy0 + dpx(10), ix1, iy1 - dpx(10), C_BG, ca);
@@ -14463,6 +16231,7 @@ static void ui_paint(HWND h) {
     if (!g_search_on) { /* this page's sections: centred when there's room, like the launcher's "Discover" */
         int grp = GROUP_OF[g_tab], n = 0, ids[NTABS], ws[NTABS], gap = dpx(26), total = 0;
         for (int t = 0; t < NTABS; t++) if (GROUP_OF[t] == grp) ids[n++] = t;
+        if (grp == 1 && n == 3) { ids[1] = TAB_MYTHEME; ids[2] = TAB_PANEL; } /* Themes, My theme, Panel */
         HFONT f = F_BOLD;
         for (int pass = 0; pass < 2; pass++) {
             total = 0;
@@ -14579,13 +16348,19 @@ static void ui_paint(HWND h) {
             if (g_want_recent) { recent_load(); g_want_recent = 0; }
             int pry0 = y;
             int prh = g_compact ? dpx(40) : dpx(46), prs = g_compact ? dpx(42) : dpx(48);
-            for (int p = 0; p < NPROF && y + prh <= dy0 - dpx(8); p++) { /* like a friends list */
+            int pl[NPROF + 3], npl = prof_list(pl), vis = (dy0 - dpx(8) - (tip != -1 ? tiph : 0) - y + (prs - prh)) / prs;
+            if (vis < 3) vis = (dy0 - dpx(8) - y + (prs - prh)) / prs; /* small panel: the list matters more than a tip */
+            if (vis < 1) vis = 1;
+            g_plist_max = npl > vis ? npl - vis : 0;
+            g_plist_top = clampi(g_plist_top, 0, g_plist_max);
+            for (int li = g_plist_top; li < npl && li < g_plist_top + vis && y + prh <= dy0 - dpx(8); li++) { /* like a friends list; the wheel scrolls it */
+                int p = pl[li];
                 Profile *pr = &g_prof[p];
                 int inuse = pr->saved && profile_in_use(p), kind = pr->saved ? H_PLOAD : H_PSAVE, hv = hov(kind, p);
                 int ry0 = y, ry1 = y + prh;
                 if (hv) p_rrect((float)(px0 - dpx(6)), (float)ry0, (float)(px1 + dpx(2)), (float)ry1, dpf(8), 0, C_HOVER, 1);
                 float ar = dpf(17), acx = px0 + ar, acy = (ry0 + ry1) / 2.0f;
-                if (pr->saved) { p_circle(acx, acy, ar, 0, lerpc(C_CARD, C_TEXT, 0.05f), 1); prof_crosshair(pr, acx, acy, dpx(26)); }
+                if (pr->saved) prof_avatar(p, acx, acy, ar, lerpc(C_CARD, C_TEXT, 0.05f));
                 else { /* an empty slot: dashed outline and a + */
                     COLORREF dc2 = hv ? C_ACCENT : C_DIM;
                     for (int k = 0; k < 12; k++) p_arc(acx, acy, ar - dpf(1), dpf(1.4f), k * 0.5236f, 0.30f, dc2, 1);
@@ -14598,25 +16373,30 @@ static void ui_paint(HWND h) {
                     p_circle(dx, dyy, dpf(4.3f), 0, inuse ? RGB(52, 199, 89) : lerpc(C_DIM, C_BG, 0.2f), 1);
                 }
                 wchar_t nm[32], sub[96];
-                if (pr->saved) wsprintfW(nm, L"Profile %d", p + 1); else wsprintfW(nm, L"Empty slot %d", p + 1);
+                if (pr->saved) prof_label(p, nm); else wcscpy(nm, L"Empty slot");
                 if (!pr->saved) wcscpy(sub, L"+ Save current crosshair here");
                 else if (inuse) wcscpy(sub, L"In use");
                 else {
                     wchar_t kt[40] = {0};
-                    if (KB[A_PROF1 + p].vk) key_text(KB[A_PROF1 + p], kt);
+                    if (p < 3 && KB[A_PROF1 + p].vk) key_text(KB[A_PROF1 + p], kt);
                     if (kt[0]) wsprintfW(sub, L"%s  \x00b7  %s", STYLE_NAMES[pr->style], kt);
                     else lstrcpynW(sub, STYLE_NAMES[pr->style], 96);
                 }
                 int tx = (int)(acx + ar) + dpx(12);
-                q_text(tx, ry0 + dpx(5), px1, ry0 + dpx(25), nm, F_BOLD, pr->saved ? C_TEXT : C_MUTED, DT_LEFT);
+                q_text(tx, ry0 + dpx(5), px1, ry0 + dpx(25), nm, F_BOLD, pr->saved ? C_TEXT : C_MUTED, DT_LEFT | DT_END_ELLIPSIS);
                 q_text(tx, ry0 + dpx(23), px1, ry0 + dpx(41), sub, fitf(sub, px1 - tx, F_SMALL, F_XS, F_XS), inuse || (!pr->saved && hv) ? C_ACCLT : C_DIM, DT_LEFT | DT_END_ELLIPSIS);
                 hit(px0 - dpx(6), ry0, px1 + dpx(2), ry1, kind, p);
                 y += prs;
             }
             SetRect(&g_profl_r, px0 - dpx(6), pry0, px1 + dpx(2), y - dpx(2));
+            if (g_plist_max > 0) { /* more than fit: a scroll bar */
+                float lh = (float)(y - dpx(2) - pry0), sh = lh * vis / npl, sy = pry0 + (lh - sh) * g_plist_top / g_plist_max;
+                p_rrect((float)(px1 + dpx(5)), sy, (float)(px1 + dpx(8)), sy + sh, dpf(1.5f), 0, lerpc(C_TRACK, C_MUTED, 0.35f), 1);
+            }
             if (tip == -2 && dy0 - dpx(8) - tiph >= y) { /* you copied a crosshair code: use it? */
                 int ty0 = dy0 - dpx(8) - dpx(58), ty1 = dy0 - dpx(8);
-                p_rrect((float)px0, (float)ty0, (float)px1, (float)ty1, dpf(10), 0, lerpc(C_CARD, C_ACCENT, 0.10f), 1);
+                hit(px0, ty0, px1, ty1, H_CLIPUSE, 2); /* pointing at it previews it */
+                p_rrect((float)px0, (float)ty0, (float)px1, (float)ty1, dpf(10), 0, lerpc(C_CARD, C_ACCENT, g_hk == H_CLIPUSE ? 0.16f : 0.10f), 1);
                 p_rrect((float)px0, (float)ty0 + dpf(8), (float)px0 + dpf(3), (float)ty1 - dpf(8), dpf(1.5f), 0, C_ACCENT, 1);
                 XhCode cc;
                 if (xh_code_decode(g_clip_code, &cc)) { /* a little picture of it */
@@ -14624,7 +16404,9 @@ static void ui_paint(HWND h) {
                     COLORREF ink = cc.color == CUSTOM_COLOR ? RGB(cc.r, cc.g, cc.b) : RGB(COLORS[cc.color].r, COLORS[cc.color].g, COLORS[cc.color].b);
                     g_dyn_r = GetRValue(ink); g_dyn_g = GetGValue(ink); g_dyn_b = GetBValue(ink);
                     p_circle(px0 + dpf(22), ty0 + dpf(22), dpf(13), 0, lerpc(C_CARD, C_TEXT, 0.06f), 1);
+                    if (cc.grad) { g_grad_on = cc.grad; g_grad_r = COLORS[cc.gcol].r; g_grad_g = COLORS[cc.gcol].g; g_grad_b = COLORS[cc.gcol].b; g_grad_dir = cc.gdir; }
                     p_crosshair(px0 + dpf(22), ty0 + dpf(22), dpx(22), cc.style, -1, dpf(7), 2, cc.outline, 1.0f);
+                    g_grad_on = 0;
                     g_dyn_r = kr; g_dyn_g = kg; g_dyn_b = kb;
                 }
                 q_text(px0 + dpx(42), ty0 + dpx(6), px1 - dpx(24), ty0 + dpx(22), L"You copied a crosshair code", F_XS, C_TEXT, DT_LEFT | DT_END_ELLIPSIS);
@@ -14801,6 +16583,14 @@ static void ui_paint(HWND h) {
         g_dpi = cd;
         fonts_swap(g_cfont);
     }
+    int pgs = g_tab == TAB_CROSSHAIR || g_tab == TAB_THEME || g_tab == TAB_PROFILES || g_tab == TAB_PANEL || g_tab == TAB_MYTHEME, pg0 = top;
+    RECT pg_clip = g_clip;
+    if (pgs) {
+        RECT cc = {mx0 + 1, hy1 + dpx(8), mx1 - 1, my1 - 1};
+        IntersectRect(&g_clip, &g_clip, &cc);
+        top -= g_pgs[g_tab];
+        g_page_end = top;
+    }
     switch (g_tab) {
     case TAB_CROSSHAIR: tab_crosshair(cx0, top, cx1); break;
     case TAB_COLOR: tab_color(cx0, top, cx1); break;
@@ -14814,7 +16604,23 @@ static void ui_paint(HWND h) {
     case TAB_UPDATES: tab_updates(cx0, top, cx1, cbot - dpx(50)); break;
     case TAB_DOWNLOADS: tab_downloads(cx0, top, cx1, cbot - dpx(4)); break;
     case TAB_PANEL: tab_panel(cx0, top, cx1); break;
+    case TAB_MYTHEME: tab_mytheme(cx0, top, cx1); break;
     }
+    g_pgs_max = 0;
+    if (pgs) { /* taller than the window: a scroll bar */
+        int total = g_page_end + g_pgs[g_tab] - pg0, view = my1 - dpx(10) - pg0;
+        g_pgs_max = total > view ? total - view : 0;
+        if (g_pgs[g_tab] > g_pgs_max) { g_pgs[g_tab] = g_pgs_max; g_anim_until = GetTickCount() + 60; } /* it got shorter: draw again */
+        if (g_seek_row) { /* came from search: bring that row into view */
+            if (g_seek_row == 2 && g_seek_y1 > pg0 + view) { g_pgs[g_tab] = clampi(g_pgs[g_tab] + g_seek_y0 - pg0 - dpx(40), 0, g_pgs_max); g_anim_until = GetTickCount() + 60; }
+            g_seek_row = 0;
+        }
+        if (g_pgs_max > 0) {
+            float th = (float)view * view / total, ty = pg0 + (view - th) * g_pgs[g_tab] / (float)g_pgs_max;
+            p_rrect((float)(mx1 - dpx(8)), ty, (float)(mx1 - dpx(4)), ty + th, dpf(2), 0, lerpc(C_TRACK, C_MUTED, 0.35f), 1);
+        }
+        g_clip = pg_clip;
+    } else g_seek_row = 0;
     if (g_compact) { fonts_swap(g_cfont); g_dpi = keep_dpi; }
     if (sdx) {
         flush_text(mem); /* the page's text is clipped to the card too */
@@ -14985,7 +16791,7 @@ static void ui_paint(HWND h) {
         }
         for (int i = g_sres_top; i < g_sres_top + shown; i++) {
             int code = g_sres[i];
-            int y0 = ry + dpx(6) + (i - g_sres_top) * rh, sel = i == g_search_sel || hov(H_SEARCHRES, i);
+            int y0 = ry + dpx(6) + (i - g_sres_top) * rh, sel = i == g_search_sel || hov(H_SEARCHRES, i) || hov(H_SPIN, g_sres[i]);
             float icx = rx0 + dpf(30), icy = y0 + rh / 2.0f;
             if (sel) p_rrect((float)(rx0 + dpx(6)), (float)y0, (float)(rx1 - dpx(6)), (float)(y0 + rh), dpf(7), 0, C_HOVER, 1);
             const wchar_t *ti, *kind;
@@ -15003,9 +16809,11 @@ static void ui_paint(HWND h) {
                 p_rrect(icx - dpf(10), icy - dpf(10), icx + dpf(10), icy + dpf(10), dpf(5), dpf(1.3f), C_MUTED, 1);
                 ic_chev(icx + dpf(0.5f), icy, 2, dpf(4), C_MUTED);
             } else if (code >= 3000) {
-                wsprintfW(tb, L"Profile %d  \x00b7  %s", code - 3000 + 1, STYLE_NAMES[g_prof[code - 3000].style]);
+                wchar_t pl[32];
+                prof_label(code - 3000, pl);
+                wsprintfW(tb, L"%s  \x00b7  %s", pl, STYLE_NAMES[g_prof[code - 3000].style]);
                 ti = tb; kind = L"Profile";
-                prof_crosshair(&g_prof[code - 3000], icx, icy, dpx(22));
+                prof_avatar(code - 3000, icx, icy, dpf(12), C_CARD);
             } else if (code >= 2000) {
                 Theme th;
                 theme_get(code - 2000, &th);
@@ -15024,8 +16832,20 @@ static void ui_paint(HWND h) {
                 nav_icon(it->tab >= 0 ? it->tab : TAB_GENERAL, icx, icy, C_MUTED);
             }
             q_text(rx0 + dpx(50), y0, rx1 - dpx(124), y0 + rh, ti, fitf(ti, rx1 - rx0 - dpx(176), F_BOLD, F_SMALL, F_XS), C_TEXT, DT_LEFT);
-            { int kw = text_w(F_SMALL, kind); q_text(rx1 - dpx(14) - kw - dpx(2), y0, rx1 - dpx(10), y0 + rh, kind, F_SMALL, sel ? C_ACCLT : C_DIM, DT_LEFT); }
+            int kw = text_w(F_SMALL, kind);
+            q_text(rx1 - dpx(14) - kw - dpx(2), y0, rx1 - dpx(10), y0 + rh, kind, F_SMALL, sel ? C_ACCLT : C_DIM, DT_LEFT);
             hit(rx0 + dpx(6), y0, rx1 - dpx(6), y0 + rh, H_SEARCHRES, i);
+            if (code < 1000 && SEARCH[code].tab >= 0) { /* a setting: pin it from here */
+                int pinned = pin_find(SEARCH[code].title) >= 0, hp = hov(H_SPIN, code);
+                if (sel || pinned) {
+                    float px = (float)(rx1 - dpx(14) - kw - dpx(20)), py = y0 + rh / 2.0f;
+                    if (hp) p_circle(px, py, dpf(11), 0, lerpc(C_HOVER, C_TEXT, 0.08f), 1);
+                    COLORREF pc = pinned ? C_ACCENT : hp ? C_TEXT : C_DIM;
+                    p_circle(px, py - dpf(2.5f), dpf(3.6f), pinned ? 0 : dpf(1.3f), pc, 1);
+                    p_line(px, py + dpf(1), px, py + dpf(6), dpf(1.4f), pc, 1);
+                    hit((int)(px - dpf(11)), (int)(py - dpf(11)), (int)(px + dpf(11)), (int)(py + dpf(11)), H_SPIN, code);
+                }
+            }
         }
     }
     if (g_rip_t) { /* click ripple, inside what was clicked */
@@ -15345,6 +17165,7 @@ static void ui_paint(HWND h) {
     g_paint_dc = NULL;
     GdiFlush();
     flush_text(mem);
+    if (acc_peek >= 0 && peek < 0) accent_apply(acc_for(S.theme)); /* only a preview */
     { /* keyboard focus: an outline around the control Tab is on */
         const Hit *f = kf_find();
         if (f) {
@@ -15490,14 +17311,14 @@ static void search_go(int i) {
     if (code >= 1000) { /* a crosshair, theme or profile: use it right away */
         wchar_t m[96];
         g_search_on = 0; g_search[0] = 0; g_nsres = 0; g_tip_show = 0;
-        if (code >= 3000) { if (load_profile(code - 3000)) { apply(); wsprintfW(m, L"Loaded Profile %d.", code - 3000 + 1); ui_set_status(m); } }
+        if (code >= 3000) { if (load_profile(code - 3000)) { wchar_t pl[32]; prof_label(code - 3000, pl); apply(); wsprintfW(m, L"Loaded %s.", pl); ui_set_status(m); } }
         else if (code >= 2000) { g_tab = TAB_THEME; use_theme(code - 2000); }
         else { g_tab = TAB_CROSSHAIR; g_edit_l2 = 0; S.style = code - 1000; apply(); wsprintfW(m, L"Crosshair: %s.", STYLE_NAMES[S.style]); ui_set_status(m); }
         ui_redraw();
         return;
     }
     const SearchItem *it = &SEARCH[code];
-    if (it->tab >= 0) { g_tab = it->tab; g_kscroll = 0; g_uscroll = 0; }
+    if (it->tab >= 0) { g_tab = it->tab; g_kscroll = 0; g_uscroll = 0; g_pgs[g_tab] = 0; g_seek_row = 1; }
     if (it->tab >= 0) { /* where that setting lives, for a few seconds */
         int grp = GROUP_OF[it->tab];
         const wchar_t *gn = grp < 4 ? GROUP_NAMES[grp] : L"Updates";
@@ -15522,7 +17343,15 @@ static void search_go(int i) {
 enum { MI_CLOSE = 1, MI_FULL, MI_PREV, MI_NEXT, MI_SHOW, MI_PROF = 10 };
 static int g_mini_hk = H_NONE, g_mini_hv = -1;
 #define MINI_W 232
-#define MINI_H 330
+#define MINI_H 372
+static int mini_h(void) { int l[NPROF + 3]; return dpx(MINI_H + (prof_list(l) > 5 ? 52 : 0)); } /* two rows of profiles */
+enum { MI_SMALLER = 6, MI_BIGGER, MI_COLOR };
+static int g_mini_faded;
+static void mini_fade(HWND h, int faded) { /* see-through while the mouse is somewhere else */
+    if (faded == g_mini_faded) return;
+    g_mini_faded = faded;
+    SetLayeredWindowAttributes(h, 0, faded ? 150 : 255, LWA_ALPHA);
+}
 static void mini_paint(HWND h) {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
@@ -15585,6 +17414,30 @@ static void mini_paint(HWND h) {
             hit(bx0, y, bx0 + bs, y + bs, H_MINI, k ? MI_NEXT : MI_PREV);
         }
         q_text(pad + bs, y, W - pad - bs, y + bs, STYLE_NAMES[S.style], F_BOLD, C_TEXT, DT_CENTER | DT_END_ELLIPSIS);
+        y += bs + dpx(8);
+    }
+    { /* size - / + and the color (click: the next of your saved colors) */
+        int bs = dpx(28);
+        for (int k = 0; k < 2; k++) {
+            int bx0 = pad + k * (bs + dpx(56)), hv = hov(H_MINI, k ? MI_BIGGER : MI_SMALLER);
+            p_rrect((float)bx0, (float)y, (float)(bx0 + bs), (float)(y + bs), dpf(8), 0, hv ? C_HOVER : C_CARD, 1);
+            p_rrect((float)bx0, (float)y, (float)(bx0 + bs), (float)(y + bs), dpf(8), 1, C_BORDER, 1);
+            float mx = bx0 + bs / 2.0f, my = y + bs / 2.0f;
+            p_line(mx - dpf(4.5f), my, mx + dpf(4.5f), my, dpf(1.5f), hv ? C_TEXT : C_MUTED, 1);
+            if (k) p_line(mx, my - dpf(4.5f), mx, my + dpf(4.5f), dpf(1.5f), hv ? C_TEXT : C_MUTED, 1);
+            hit(bx0, y, bx0 + bs, y + bs, H_MINI, k ? MI_BIGGER : MI_SMALLER);
+        }
+        wchar_t sz[16];
+        wsprintfW(sz, L"%d px", SIZES[S.size]);
+        q_text(pad + bs, y, pad + bs + dpx(56), y + bs, sz, F_SMALL, C_TEXT, DT_CENTER);
+        int hv = hov(H_MINI, MI_COLOR);
+        float ccx = W - pad - dpf(14), ccy = y + bs / 2.0f;
+        COLORREF cc = RGB(COLORS[S.color].r, COLORS[S.color].g, COLORS[S.color].b);
+        if (hv) p_circle(ccx, ccy, dpf(13), dpf(1.6f), C_ACCENT, 1);
+        p_circle(ccx, ccy, dpf(10), 0, cc, 1);
+        p_circle(ccx, ccy, dpf(10), dpf(1), C_TEXT, 0.25f);
+        q_text(W - pad - dpx(110), y, (int)(ccx - dpf(16)), y + bs, L"Color", F_SMALL, C_MUTED, DT_RIGHT);
+        hit((int)(ccx - dpf(14)), y, (int)(ccx + dpf(14)), y + bs, H_MINI, MI_COLOR);
         y += bs + dpx(10);
     }
     { /* on / off */
@@ -15596,13 +17449,14 @@ static void mini_paint(HWND h) {
     y += dpx(10);
     q_text(pad, y, W - pad, y + dpx(16), L"Profiles", F_XS, C_DIM, DT_LEFT);
     y += dpx(20);
-    for (int p = 0; p < NPROF; p++) { /* load (or save into an empty one) */
+    int pl[NPROF + 3], npl = prof_list(pl), per = npl <= 3 ? 3 : 5;
+    for (int li = 0; li < npl; li++) { /* load (or save into an empty one) */
+        int p = pl[li];
         Profile *pr = &g_prof[p];
-        float cx = pad + (W - 2 * pad) * (p + 0.5f) / NPROF, cy = y + dpf(20), r = dpf(19);
+        float r = npl <= 3 ? dpf(19) : dpf(15), cx = pad + (W - 2 * pad) * (li % per + 0.5f) / per, cy = y + r + dpf(1) + (li / per) * dpf(52);
         int hv = hov(H_MINI, MI_PROF + p), inuse = pr->saved && profile_in_use(p);
         if (pr->saved) {
-            p_circle(cx, cy, r, 0, hv ? C_HOVER : lerpc(C_CARD, C_TEXT, 0.05f), 1);
-            prof_crosshair(pr, cx, cy, dpx(26));
+            prof_avatar(p, cx, cy, r, hv ? C_HOVER : lerpc(C_CARD, C_TEXT, 0.05f));
             if (inuse || hv) p_circle(cx, cy, r + dpf(2), dpf(1.6f), inuse ? C_ACCENT : C_BORDER, 1);
         } else {
             COLORREF dc2 = hv ? C_ACCENT : C_DIM;
@@ -15610,10 +17464,12 @@ static void mini_paint(HWND h) {
             p_line(cx - dpf(5), cy, cx + dpf(5), cy, dpf(1.5f), dc2, 1);
             p_line(cx, cy - dpf(5), cx, cy + dpf(5), dpf(1.5f), dc2, 1);
         }
-        wchar_t t[8];
-        wsprintfW(t, L"%d", p + 1);
-        q_text((int)(cx - r), (int)(cy + r + dpf(3)), (int)(cx + r), (int)(cy + r + dpf(18)), t, F_XS, inuse ? C_ACCLT : C_MUTED, DT_CENTER);
-        hit((int)(cx - r - dpf(4)), (int)(cy - r - dpf(4)), (int)(cx + r + dpf(4)), (int)(cy + r + dpf(18)), H_MINI, MI_PROF + p);
+        wchar_t t[32];
+        int cw2 = (W - 2 * pad) / per;
+        if (g_prof_name[p][0]) prof_label(p, t); else wsprintfW(t, L"%d", p + 1);
+        if (!pr->saved) wcscpy(t, L"Save");
+        q_text((int)cx - cw2 / 2 + dpx(1), (int)(cy + r + dpf(3)), (int)cx + cw2 / 2 - dpx(1), (int)(cy + r + dpf(18)), t, F_XS, inuse ? C_ACCLT : C_MUTED, DT_CENTER | DT_END_ELLIPSIS);
+        hit((int)cx - cw2 / 2, (int)(cy - r - dpf(2)), (int)cx + cw2 / 2, (int)(cy + r + dpf(18)), H_MINI, MI_PROF + p);
     }
     g_sharp = 1.0f;
     GdiFlush();
@@ -15627,8 +17483,24 @@ static void mini_paint(HWND h) {
     EndPaint(h, &ps);
 }
 static void mini_click(HWND h, int v) {
-    if (v == MI_CLOSE) { DestroyWindow(h); return; }
-    if (v == MI_FULL) { DestroyWindow(h); ui_open(-1); return; }
+    if (v == MI_CLOSE) { ini_set(L"mini_on", 0); DestroyWindow(h); return; }
+    if (v == MI_FULL) { ini_set(L"mini_on", 0); DestroyWindow(h); ui_open(-1); return; }
+    if (v == MI_SMALLER || v == MI_BIGGER) { S.size = clampi(S.size + (v == MI_BIGGER ? 1 : -1), 0, NSIZES - 1); apply(); InvalidateRect(h, NULL, FALSE); return; }
+    if (v == MI_COLOR) { /* the next of your saved colors; the presets if you haven't saved any */
+        COLORREF l[8], cur = RGB(COLORS[CUSTOM_COLOR].r, COLORS[CUSTOM_COLOR].g, COLORS[CUSTOM_COLOR].b);
+        int n = swatch_list(L"saved_colors", l, 8), k = -1;
+        if (n) {
+            if (S.color == CUSTOM_COLOR) for (int i = 0; i < n; i++) if (l[i] == cur) { k = i; break; }
+            use_custom(l[(k + 1) % n]);
+        } else {
+            int c = S.color;
+            do c = (c + 1) % NCOLORS; while (c == CUSTOM_COLOR);
+            S.color = c;
+            apply();
+        }
+        InvalidateRect(h, NULL, FALSE);
+        return;
+    }
     if (v == MI_PREV || v == MI_NEXT) { /* the next crosshair you can use */
         int st = S.style;
         for (int k = 0; k < NSTYLES; k++) {
@@ -15641,7 +17513,12 @@ static void mini_click(HWND h, int v) {
     else if (v >= MI_PROF && v < MI_PROF + NPROF) {
         int p = v - MI_PROF;
         if (g_prof[p].saved) { if (load_profile(p)) apply(); }
-        else { save_profile(p); }
+        else { /* saved into an empty one: it may need a second row now */
+            RECT wr;
+            save_profile(p);
+            GetWindowRect(h, &wr);
+            if (wr.bottom - wr.top != mini_h()) SetWindowPos(h, NULL, wr.left, wr.top - (mini_h() - (wr.bottom - wr.top)), wr.right - wr.left, mini_h(), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     InvalidateRect(h, NULL, FALSE);
 }
@@ -15660,12 +17537,14 @@ static LRESULT CALLBACK mini_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         const Hit *ht = hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         int k = ht ? ht->kind : H_NONE, v = ht ? ht->val : -1;
+        KillTimer(h, 2);
+        mini_fade(h, 0);
         if (k != g_mini_hk || v != g_mini_hv) { g_mini_hk = k; g_mini_hv = v; InvalidateRect(h, NULL, FALSE); }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
         TrackMouseEvent(&tme);
         return 0;
     }
-    case WM_MOUSELEAVE: g_mini_hk = H_NONE; g_mini_hv = -1; InvalidateRect(h, NULL, FALSE); return 0;
+    case WM_MOUSELEAVE: g_mini_hk = H_NONE; g_mini_hv = -1; InvalidateRect(h, NULL, FALSE); SetTimer(h, 2, 1200, NULL); return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursorW(NULL, (LPCWSTR)(g_mini_hk == H_MINI ? IDC_HAND : IDC_ARROW))); return TRUE; }
         break;
@@ -15680,7 +17559,10 @@ static LRESULT CALLBACK mini_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         apply();
         return 0;
     }
-    case WM_TIMER: if (S.anim || S.motion || g_kick > 0) InvalidateRect(h, NULL, FALSE); return 0;
+    case WM_TIMER:
+        if (wp == 2) { KillTimer(h, 2); mini_fade(h, 1); return 0; } /* the mouse left a while ago */
+        if (fx_moving() || g_kick > 0) InvalidateRect(h, NULL, FALSE);
+        return 0;
     case WM_EXITSIZEMOVE: {
         RECT wr;
         GetWindowRect(h, &wr);
@@ -15709,7 +17591,7 @@ static void mini_open(void) {
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         reg = RegisterClassW(&wc) != 0;
     }
-    int w = dpx(MINI_W), hh = dpx(MINI_H);
+    int w = dpx(MINI_W), hh = mini_h();
     MONITORINFO mi = {sizeof(mi)};
     POINT cp;
     GetCursorPos(&cp);
@@ -15723,9 +17605,13 @@ static void mini_open(void) {
         GetMonitorInfoW(hm, &m2);
         if (!IntersectRect(&vis, &want, &m2.rcWork) || vis.right - vis.left < w / 2) { x = m2.rcWork.right - w - dpx(24); y = m2.rcWork.bottom - hh - dpx(24); }
     }
-    g_mini = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"CrosshairMini", L"Crosshair (mini)", WS_POPUP,
+    g_mini = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, L"CrosshairMini", L"Crosshair (mini)", WS_POPUP,
                              x, y, w, hh, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_mini) return;
+    g_mini_faded = -1;
+    mini_fade(g_mini, 0);
+    SetTimer(g_mini, 2, 2500, NULL); /* fades if the mouse never comes over */
+    ini_set(L"mini_on", 1); /* opens again next time */
     g_mini_hk = H_NONE;
     g_mini_hv = -1;
     ShowWindow(g_mini, SW_SHOWNOACTIVATE);
@@ -15771,11 +17657,12 @@ static void ui_click(HWND h, int x, int y) {
         } else if (ht->kind == H_THEME) crumb(L"picked a theme");
         else if (ht->kind == H_COLOR) crumb(L"picked a color");
         else if (ht->kind == H_PLOAD || ht->kind == H_PSAVE) crumb(L"%s profile %d", ht->kind == H_PLOAD ? L"loaded" : L"saved", ht->val + 1);
+        else if (ht->kind == H_PCARD) crumb(L"clicked profile card %d", ht->val + 1);
         else if (ht->kind == H_SIZE) crumb(L"changed panel size");
         else if (ht->kind == H_PERFBTN) crumb(ht->val ? L"clicked Undo all FPS changes" : L"clicked Apply now (FPS Boost)");
     }
     if (g_tip_show) { g_tip_show = 0; ui_redraw(); }
-    if (g_search_on && (!ht || (ht->kind != H_SEARCH && ht->kind != H_SEARCHRES))) { g_search_on = 0; g_search[0] = 0; g_nsres = 0; ui_redraw(); }
+    if (g_search_on && (!ht || (ht->kind != H_SEARCH && ht->kind != H_SEARCHRES && ht->kind != H_SPIN))) { g_search_on = 0; g_search[0] = 0; g_nsres = 0; ui_redraw(); }
     if (g_cedit && (!ht || ht->kind != H_TEDIT)) { /* clicked away: keep a name; a code only if it's a real one */
         if (g_cedit == 1) { COLORREF c; if (parse_hex(g_cedit_buf, &c)) cedit_commit(1); else g_cedit = 0; }
         else cedit_commit(1);
@@ -15833,9 +17720,16 @@ static void ui_click(HWND h, int x, int y) {
         return;
     }
     case H_TILES: g_tiles_mine = v ? 1 : 0; save_settings(); ui_redraw(); return;
-    case H_CLIPUSE: clip_done(v); ui_redraw(); return;
+    case H_CLIPUSE: if (v == 2) return; clip_done(v); ui_redraw(); return;
     case H_MINIBTN: mini_open(); return;
-    case H_PIN: if (v >= 100) { if (v - 100 < g_npins) pin_toggle(g_pins[v - 100]); } else pin_go(v); ui_redraw(); return;
+    case H_ACH: return;
+    case H_SPIN: if (v >= 0 && v < NSEARCH) pin_toggle(SEARCH[v].title); ui_redraw(); return;
+    case H_PIN:
+        if (v >= 100) { if (v - 100 < g_npins) pin_toggle(g_pins[v - 100]); }
+        else if (!(GetKeyState(VK_LBUTTON) & 0x8000)) pin_go(v); /* pressed with the keyboard */
+        else { g_pin_drag = v; g_pin_moved = 0; g_pin_x0 = g_pin_mx = x; SetCapture(h); } /* a click jumps there; a drag moves it */
+        ui_redraw();
+        return;
     case H_FB:
         if (v == 1 || v == 2) { g_fb_choice = v; if (g_cedit != 3) cedit_start(3, 0); }
         else if (v == 3) { if (g_cedit == 3) cedit_commit(0); else fb_send(); }
@@ -15885,16 +17779,30 @@ static void ui_click(HWND h, int x, int y) {
         return;
     case H_POPBG: if (v == 0) { g_popup = 0; ui_redraw(); } return; /* inside the popup's own box: nothing */
     case H_ACCENT: {
-        wchar_t m[80];
+        wchar_t m[120];
+        int k = clampi(v, 0, ACC_N - 1);
+        if (k == ACC_CUSTOM) { /* any color you like */
+            COLORREF c = g_acc_rgb;
+            if (!pick_color(&c)) { ui_redraw(); return; }
+            g_acc_rgb = c;
+        }
         panel_trial();
-        g_accent = clampi(v, 0, 8);
+        if (g_acc_per && g_ini[0]) { /* just this theme */
+            wchar_t key[12], val[8];
+            wsprintfW(key, L"t%d", S.theme);
+            wsprintfW(val, L"%d", k);
+            WritePrivateProfileStringW(L"theme_accent", key, val, g_ini);
+        } else g_accent = k;
         theme_set(S.theme);
         save_settings();
-        if (g_accent) wsprintfW(m, L"Accent color: %s, with every theme.", ACCENT_NAMES[g_accent]);
+        if (g_acc_per) wsprintfW(m, L"Accent for %s: %s.", g_th.name, k ? ACCENT_NAMES[k] : L"its own");
+        else if (k) wsprintfW(m, L"Accent color: %s, with every theme.", ACCENT_NAMES[k]);
         else wcscpy(m, L"Accent color: each theme's own.");
         ui_set_status(m);
+        ui_redraw();
         return;
     }
+    case H_ACCSPEED: g_acc_speed = clampi(v, 0, 2); save_settings(); ui_redraw(); return;
     case H_RECENT:
         look_load();
         if (v > 0 && v < g_nlook) {
@@ -16065,6 +17973,14 @@ static void ui_click(HWND h, int x, int y) {
         return;
     }
     case H_TAB: g_tab = v; g_capture = -1; g_ui_status[0] = 0; ui_redraw(); break;
+    case H_FAV: {
+        wchar_t m[96];
+        if (v < 0 || v >= NSTYLES) return;
+        wsprintfW(m, fav_toggle(v) ? L"%s is in your favorites now, at the top of this page." : L"%s is out of your favorites.", STYLE_NAMES[v]);
+        ui_set_status(m);
+        ui_redraw();
+        return;
+    }
     case H_STYLE:
         if (g_edit_l2) { S.l2_style = v; if (v >= 0) crumb(L"layer 2: %s", STYLE_NAMES[v]); }
         else S.style = v;
@@ -16139,6 +18055,25 @@ static void ui_click(HWND h, int x, int y) {
         else if (v == T_MENUHIDE) { S.menu_hide = !S.menu_hide; save_settings(); scene_timer_sync(); ui_redraw(); }
         else if (v == T_COMPACT) { panel_trial(); g_compact = !g_compact; save_settings(); ui_set_status(g_compact ? L"Compact layout on." : L"Compact layout off."); }
         else if (v == T_CALM) { panel_trial(); g_calm = !g_calm; g_anim_until = GetTickCount(); save_settings(); ui_set_status(g_calm ? L"Animations off. Theme art stands still." : L"Animations on."); }
+        else if (v == T_SEASON) {
+            g_season_on = !g_season_on;
+            ini_set(L"season_auto", g_season_on);
+            if (g_season_on) ini_set(L"season_done", 0); /* in season right now: put it on */
+            int key, now = season_now(&key);
+            if (season_check()) use_theme(S.theme);
+            save_settings();
+            if (g_season_on && now >= 0) { Theme st; wchar_t m[96]; theme_get(now, &st); wsprintfW(m, L"Seasonal themes on. It's time for %s!", st.name); ui_set_status(m); }
+            else ui_set_status(g_season_on ? L"Seasonal themes on. The next one starts by itself." : L"Seasonal themes off.");
+            ui_redraw();
+        }
+        else if (v == T_ACCPER) {
+            panel_trial();
+            g_acc_per = !g_acc_per;
+            theme_set(S.theme);
+            save_settings();
+            ui_set_status(g_acc_per ? L"Each theme now keeps its own accent: pick one while a theme is on." : L"One accent for every theme again.");
+            ui_redraw();
+        }
         else if (v == T_PEEK) { panel_trial(); g_peek_on = !g_peek_on; save_settings(); ui_redraw(); }
         else if (v == T_POSON) { g_pos_on = !g_pos_on; save_settings(); if (!g_pos_on) { ini_set(L"ui_x", -32000); ini_set(L"ui_y", -32000); } ui_redraw(); }
         break;
@@ -16165,23 +18100,118 @@ static void ui_click(HWND h, int x, int y) {
         break;
     case H_MODE: S.center = v; apply(); break;
     case H_DONE: DestroyWindow(h); return;
-    case H_FXSEG: if (v == 3) { S.grad = 1; S.anim = 0; } else { S.grad = 0; S.anim = v; } apply(); break;
-    case H_MOTION: S.motion = v; apply(); break;
+    case H_FXSEG:
+        if (v == 4 || v == 5) { S.grad = v == 5 ? 2 : 1; S.anim = 0; }
+        else { S.grad = 0; S.anim = v == 2 ? (S.anim >= 3 ? S.anim : 4) : v == 3 ? 2 : v; }
+        apply();
+        break;
+    case H_L2DIR: S.l2_grad_dir = v ? 1 : 0; apply(); break;
+    case H_RAINBOW:
+        if (g_edit_l2) { S.l2_anim = S.l2_anim == 1 ? 0 : 1; S.l2_grad = 0; ui_set_status(S.l2_anim ? L"Layer 2: Rainbow. Click it again to turn it off." : L"Layer 2: Rainbow off."); }
+        else if (S.anim == 1 && !S.grad) { S.anim = 0; ui_set_status(L"Rainbow off."); }
+        else { S.anim = 1; S.grad = 0; ui_set_status(L"Rainbow."); }
+        apply();
+        break;
+    case H_XSHIFT:
+        if (v >= 0 && v < NSHIFT && g_edit_l2 && g_tab == TAB_COLOR) { /* layer 2's own */
+            wchar_t m[96];
+            if (S.l2_anim == 3 + v) { S.l2_anim = 0; wcscpy(m, L"Layer 2: color shift off."); }
+            else { S.l2_anim = 3 + v; S.l2_grad = 0; wsprintfW(m, L"Layer 2: %s. Click it again to turn it off.", v ? SHIFT_NAMES[v] : L"custom fade between both layers' colors"); }
+            ui_set_status(m);
+            apply();
+        } else if (v >= 0 && v < NSHIFT && g_tab == TAB_COLOR && S.anim == 3 + v && !S.grad) { S.anim = 0; ui_set_status(L"Color shift off."); apply(); }
+        else if (v >= 0 && v < NSHIFT) {
+            wchar_t m[96];
+            S.anim = 3 + v;
+            S.grad = 0;
+            wsprintfW(m, L"Color shift: %s.", v ? SHIFT_NAMES[v] : L"custom fade between your color and the Fade to color");
+            ui_set_status(m);
+            apply();
+        }
+        break;
+    case H_MOTION: if (!(v == 2 && S.motion >= 2)) S.motion = v; apply(); break;
+    case H_SPINDIR: S.motion = 2 + (v ? 1 : 0); apply(); break;
+    case H_BREATHE: S.breathe = clampi(v, 0, 2); apply(); break;
     case H_GRADCOL: S.grad_color = v; apply(); break;
     case H_GRADDIR: S.grad_dir = v; apply(); break;
+    case H_GRADSTYLE: S.grad = v ? 2 : 1; apply(); break;
+    case H_TWOTONE:
+        if (v >= 0 && v < NTWOTONE && g_edit_l2) { /* layer 2's own */
+            wchar_t m[96];
+            if (S.l2_grad && !S.l2_anim && S.l2_color == TWOTONE[v][0] && S.l2_grad_color == TWOTONE[v][1]) { S.l2_grad = 0; wcscpy(m, L"Layer 2: two-tone off."); }
+            else {
+                S.l2_color = TWOTONE[v][0]; S.l2_grad_color = TWOTONE[v][1]; S.l2_grad = 2; S.l2_anim = 0;
+                wsprintfW(m, L"Layer 2 two-tone: %s and %s. Click it again to turn it off.", COLORS[S.l2_color].name, COLORS[S.l2_grad_color].name);
+            }
+            ui_set_status(m);
+            apply();
+        } else if (v >= 0 && v < NTWOTONE && S.grad == 2 && S.color == TWOTONE[v][0] && S.grad_color == TWOTONE[v][1]) { S.grad = 0; ui_set_status(L"Two-tone off."); apply(); }
+        else if (v >= 0 && v < NTWOTONE) {
+            wchar_t m[96];
+            S.color = TWOTONE[v][0];
+            S.grad_color = TWOTONE[v][1];
+            S.grad = 2;
+            S.anim = 0;
+            wsprintfW(m, L"Two-tone: %s and %s. Change the split under Effects.", COLORS[S.color].name, COLORS[S.grad_color].name);
+            ui_set_status(m);
+            apply();
+        }
+        break;
     case H_SPEED: S.anim_speed = v; apply(); break;
     case H_PREVIEW: kick(); ui_redraw(); break;
     case H_THEME:
         g_theme_focus = -1; use_theme(v); break;
     case H_THPICK: {
-        COLORREF c = v ? g_cust_bg : g_cust_accent;
+        Theme tt;
+        theme_get(TH_CUSTOM, &tt);
+        COLORREF c = v == 2 ? g_cust_bg : v ? tt.accent2 : g_cust_accent;
         if (pick_color(&c)) {
-            if (v) g_cust_bg = c; else g_cust_accent = c;
+            if (v == 2) g_cust_bg = c; else if (v) g_cust_acc2 = (int)c; else g_cust_accent = c;
             use_theme(TH_CUSTOM);
-            ui_set_status(L"Custom theme on. Pick the other color too, or choose a preset above.");
+            ui_set_status(v == 2 ? L"Background color changed." : v ? L"Second color changed." : L"Accent color changed.");
         }
         break;
     }
+    case H_TPIC:
+        if (v == 0) { /* choose a picture: our own copy, so moving or deleting yours doesn't matter */
+            wchar_t file[MAX_PATH], dst[MAX_PATH];
+            int w, hh;
+            if (!pick_picture(h, L"Choose a background picture", file)) break;
+            uint32_t *t = pic_load(file, 64, 64, 0, &w, &hh);
+            if (!t) { ui_set_status(L"Couldn't open that picture. Try a jpg or png (up to 60 MB)."); break; }
+            free(t);
+            data_file(L"theme_picture.img", dst);
+            if (!dst[0] || !CopyFileW(file, dst, FALSE)) { ui_set_status(L"Couldn't copy the picture into the app's folder."); break; }
+            SetFileAttributesW(dst, FILE_ATTRIBUTE_NORMAL);
+            g_cust_pic = 1;
+            const wchar_t *nm = wcsrchr(file, L'\\');
+            lstrcpynW(g_cust_picname, nm ? nm + 1 : file, 80);
+            ini_set_str(L"theme_pic_name", g_cust_picname);
+            tpic_reset();
+            use_theme(TH_CUSTOM);
+            crumb(L"picked a background picture");
+            ui_set_status(L"That's your background now. Try Match colors to the picture.");
+        } else if (v == 1) {
+            wchar_t dst[MAX_PATH];
+            data_file(L"theme_picture.img", dst);
+            if (dst[0]) DeleteFileW(dst);
+            g_cust_pic = 0;
+            g_cust_picname[0] = 0;
+            ini_set_str(L"theme_pic_name", L"");
+            tpic_reset();
+            if (S.theme == TH_CUSTOM) theme_set(S.theme);
+            save_settings();
+            ui_set_status(L"Picture removed.");
+        } else if (v == 2) {
+            COLORREF a, a2, b;
+            if (tpic_colors(&a, &a2, &b)) {
+                g_cust_accent = a; g_cust_acc2 = (int)a2; g_cust_bg = b;
+                use_theme(TH_CUSTOM);
+                ui_set_status(g_acc_per || g_accent ? L"Colors matched. Your accent color from the Panel page still shows on top." : L"Colors matched to your picture.");
+            }
+        }
+        ui_redraw();
+        break;
     case H_SPLASHPREV: splash_preview(); break;
     case H_FPS: if (v && !roblox_change_ok()) break; g_fps = v; save_settings(); perf_report(fps_apply(1)); break;
     case H_BOOST: if (v && !roblox_change_ok()) break; g_boost = v; save_settings(); perf_sync_installs(); perf_report(g_fps > 0 ? FPS_SAME : FPS_OFF); break;
@@ -16236,16 +18266,33 @@ static void ui_click(HWND h, int x, int y) {
         }
         ui_redraw();
         break;
-    case H_PLOAD: {
-        wchar_t m[64];
-        if (load_profile(v)) { apply(); wsprintfW(m, L"Loaded Profile %d.", v + 1); ui_set_status(m); }
+    case H_PCARD:
+        if (v < 0 || v >= NPROF) break;
+        if (g_prof[v].saved && (GetKeyState(VK_LBUTTON) & 0x8000)) { /* let go here: load it; drag: move it */
+            g_pdrag = v; g_pdrag_moved = 0; g_pdrag_x0 = g_pdrag_mx = x; g_pdrag_y0 = g_pdrag_my = y;
+            SetCapture(h);
+            return;
+        }
+        k = g_prof[v].saved ? H_PLOAD : H_PSAVE; /* an empty one saves; the keyboard loads right away */
+        /* fall through */
+    case H_PLOAD:
+    case H_PSAVE: {
+        wchar_t m[96], nm[32];
+        if (v < 0 || v >= NPROF) break;
+        if (k == H_PSAVE) {
+            int fresh = !g_prof[v].saved;
+            save_profile(v);
+            prof_label(v, nm);
+            wsprintfW(m, fresh ? L"Saved as %s. Right-click it to rename it or give it a picture." : L"Saved your current setup to %s.", nm);
+            ui_set_status(m);
+            ui_redraw();
+        } else if (load_profile(v)) { apply(); prof_label(v, nm); wsprintfW(m, L"Loaded %s.", nm); ui_set_status(m); }
         break;
     }
-    case H_PSAVE: {
-        wchar_t m[64];
-        save_profile(v);
-        wsprintfW(m, L"Saved your current setup to Profile %d.", v + 1);
-        ui_set_status(m);
+    case H_PMENU: {
+        POINT sp;
+        GetCursorPos(&sp);
+        prof_menu(h, v, sp);
         break;
     }
     case H_KFKEY:
@@ -16396,8 +18443,18 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_flash_title[0]) { ui_redraw(); return 0; } /* a search result is glowing */
             if ((int)(g_anim_until - GetTickCount()) > -40) { ui_redraw(); return 0; } /* a highlight is gliding / a page fading in */
             if (g_kick > 0) kick_update();
-            if ((g_tab == TAB_FX || g_tab == TAB_LOOK) && (S.anim || S.motion || g_kick > 0)) ui_redraw();
+            if ((g_tab == TAB_FX || g_tab == TAB_LOOK || g_tab == TAB_COLOR) && (fx_moving() || g_kick > 0)) ui_redraw();
             else if (g_tab == TAB_DOWNLOADS && g_upd_state == UPD_CHECKING) ui_redraw();
+            else if (g_tab == TAB_CROSSHAIR && (g_edit_l2 ? S.l2_style >= 0 && S.l2_anim : (S.anim == 1 || S.anim >= 3))) { /* color-changing tiles */
+                static DWORD lastt;
+                DWORD now = GetTickCount();
+                if (now - lastt >= 66) { lastt = now; ui_redraw(); }
+            }
+            else if (acc_for(S.theme) >= ACC_SHIFT0 && !g_calm) { /* a color-changing accent */
+                static DWORD lasta;
+                DWORD now = GetTickCount();
+                if (now - lasta >= 90) { lasta = now; ui_redraw(); }
+            }
             else if (deco_animated(g_th.deco) && !g_calm) { /* animated theme background */
                 static DWORD last;
                 DWORD now = GetTickCount();
@@ -16507,6 +18564,18 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_MOUSEMOVE: {
+        if (g_pdrag >= 0) { /* dragging a profile card */
+            g_pdrag_mx = GET_X_LPARAM(lp); g_pdrag_my = GET_Y_LPARAM(lp);
+            if (abs(g_pdrag_mx - g_pdrag_x0) > dpx(6) || abs(g_pdrag_my - g_pdrag_y0) > dpx(6)) g_pdrag_moved = 1;
+            if (g_pdrag_moved) ui_redraw();
+            return 0;
+        }
+        if (g_pin_drag >= 0) { /* dragging a pinned chip */
+            g_pin_mx = GET_X_LPARAM(lp);
+            if (abs(g_pin_mx - g_pin_x0) > dpx(6)) g_pin_moved = 1;
+            if (g_pin_moved) ui_redraw();
+            return 0;
+        }
         if (g_rsz) { /* resizing: move the dragged edges with the mouse */
             POINT p;
             GetCursorPos(&p);
@@ -16569,6 +18638,25 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: { /* right-click the preview: a menu (Shift+right-click: next color) */
         POINT mp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         const Hit *rh = hit_at(mp.x, mp.y);
+        if (rh && !g_setup && !g_help && !g_tour && (rh->kind == H_PCARD || rh->kind == H_PLOAD || rh->kind == H_PMENU) && g_pdrag < 0) { /* a profile */
+            POINT sp = mp;
+            ClientToScreen(h, &sp);
+            prof_menu(h, rh->val, sp);
+            return 0;
+        }
+        if (rh && !g_setup && !g_help && !g_tour && (rh->kind == H_STYLE || rh->kind == H_FAV) && rh->val >= 0) { /* a crosshair: favorite it */
+            int st = rh->val, l[NSTYLES + 1], n = fav_list(l), fav = 0;
+            for (int i = 0; i < n; i++) if (l[i] == st) fav = 1;
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, 1, L"Use it");
+            AppendMenuW(m, MF_STRING, 2, fav ? L"Remove from favorites" : L"Add to favorites");
+            POINT sp = mp;
+            ClientToScreen(h, &sp);
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, h, NULL);
+            DestroyMenu(m);
+            if (cmd) { g_fake_k = cmd == 1 ? H_STYLE : H_FAV; g_fake_v = st; ui_click(h, -1, -1); }
+            return 0;
+        }
         if (!g_setup && !g_help && !g_tour && !(rh && (rh->kind == H_SWATCH || rh->kind == H_PREVIEW || rh->kind == H_PIN))) { /* a setting: pin it */
             for (int i = 0; i < g_nrows; i++) {
                 if (!PtInRect(&g_rows[i].r, mp) || pin_search_index(g_rows[i].title) < 0) continue;
@@ -16704,9 +18792,38 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_CAPTURECHANGED:
+        if (g_pdrag >= 0 && (HWND)lp != h) { g_pdrag = -1; ui_redraw(); } /* something took the mouse: put it back */
         if (g_rsz) { g_rsz = 0; SendMessageW(h, WM_EXITSIZEMOVE, 0, 0); } /* done resizing: save the size */
         break;
     case WM_LBUTTONUP:
+        if (g_pdrag >= 0) { /* dropped a profile card (or just clicked it) */
+            int from = g_pdrag, moved = g_pdrag_moved, to = from;
+            g_pdrag_mx = GET_X_LPARAM(lp); g_pdrag_my = GET_Y_LPARAM(lp);
+            if (moved) to = prof_drop_slot();
+            g_pdrag = -1;
+            ReleaseCapture();
+            if (!moved) { g_fake_k = H_PLOAD; g_fake_v = from; ui_click(h, -1, -1); }
+            else if (to != from) {
+                wchar_t nm[32], m[96];
+                prof_move(from, to);
+                prof_label(to, nm);
+                if (to < 3) wsprintfW(m, L"Moved %s to slot %d. The \"Load profile %d\" hotkey opens it now.", nm, to + 1, to + 1);
+                else wsprintfW(m, L"Moved %s to slot %d.", nm, to + 1);
+                ui_set_status(m);
+            }
+            ui_redraw();
+            return 0;
+        }
+        if (g_pin_drag >= 0) {
+            int k = g_pin_drag, moved = g_pin_moved;
+            g_pin_mx = GET_X_LPARAM(lp);
+            if (moved) pin_drop();
+            g_pin_drag = -1;
+            ReleaseCapture();
+            if (!moved) pin_go(k);
+            ui_redraw();
+            return 0;
+        }
         if (g_rsz) { ReleaseCapture(); return 0; } /* WM_CAPTURECHANGED finishes it */
         if (g_drag >= 20) swatch_push(L"recent_colors", RGB(COLORS[CUSTOM_COLOR].r, COLORS[CUSTOM_COLOR].g, COLORS[CUSTOM_COLOR].b), 8); /* a wheel pick: to Recent */
         if (g_drag >= 0) { g_drag = -1; ReleaseCapture(); ui_redraw(); }
@@ -16727,6 +18844,15 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
+        {   /* over the profile list on the right */
+            POINT mp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(h, &mp);
+            if (PtInRect(&g_profl_r, mp) && g_plist_max > 0 && !g_setup && !g_help && !g_tour) {
+                g_plist_top = clampi(g_plist_top + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1), 0, g_plist_max);
+                ui_redraw();
+                return 0;
+            }
+        }
         if (g_search_on && g_nsres > 8) { /* scroll the results */
             g_search_sel = clampi(g_search_sel + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1), 0, g_nsres - 1);
             ui_redraw();
@@ -16734,6 +18860,10 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (g_tab == TAB_UPDATES) {
             g_uscroll = clampi(g_uscroll - GET_WHEEL_DELTA_WPARAM(wp) * dpx(64) / WHEEL_DELTA, 0, g_uscroll_max);
+            ui_redraw();
+        }
+        if (g_pgs_max > 0 && (g_tab == TAB_CROSSHAIR || g_tab == TAB_THEME || g_tab == TAB_PROFILES || g_tab == TAB_PANEL || g_tab == TAB_MYTHEME)) {
+            g_pgs[g_tab] = clampi(g_pgs[g_tab] - GET_WHEEL_DELTA_WPARAM(wp) * dpx(64) / WHEEL_DELTA, 0, g_pgs_max);
             ui_redraw();
         }
         if (g_tab == TAB_KEYS) {
@@ -16924,7 +19054,7 @@ static void ui_dwm(HWND h) {
 }
 
 static void ui_open(int tab) {
-    if (g_mini) DestroyWindow(g_mini); /* Mini mode and the panel take turns */
+    if (g_mini) { ini_set(L"mini_on", 0); DestroyWindow(g_mini); } /* Mini mode and the panel take turns */
     if (g_news_wake) SetEvent(g_news_wake); /* look for a new announcement now */
     static int first = 1;
     if (first) { /* the tab you used last time, and the last page in each top section */
@@ -17282,7 +19412,7 @@ static void show_menu(void) {
 
     switch (cmd) {
     case ID_OPEN: ui_open(-1); return;
-    case ID_MINI: if (g_mini) DestroyWindow(g_mini); else mini_open(); return;
+    case ID_MINI: if (g_mini) { ini_set(L"mini_on", 0); DestroyWindow(g_mini); } else mini_open(); return;
     case ID_SHOWKEYS: card_toggle(); break;
     case ID_HIDE: set_hidden(!S.hidden); break;
     case ID_EXIT: g_exit_why = L"tray menu Exit"; DestroyWindow(g_host); return;
@@ -17349,6 +19479,7 @@ static void on_hotkey(int id) {
     case A_QUIT:   g_exit_why = L"Exit keybind"; DestroyWindow(g_host); return;
     case A_SHOWKEYS: card_toggle(); return;
     case A_SETTINGS: ui_toggle(); return;
+    case A_MINI: if (g_mini) { ini_set(L"mini_on", 0); DestroyWindow(g_mini); } else mini_open(); return;
     case A_PROF1: case A_PROF2: case A_PROF3:
         if (!load_profile(a - A_PROF1)) return;
         break;
@@ -17566,6 +19697,12 @@ static LRESULT CALLBACK host_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == UPD_TIMER) { SetTimer(h, UPD_TIMER, 6 * 3600 * 1000, NULL); update_check(0); return 0; }
         if (!g_menu_open && S.hidecur && !S.hidden && !arrow_is_blank()) blank_cursor();
         check_exclusive_fullscreen();
+        if (g_season_on) { /* a new day while running: has a season started or ended? */
+            static int sday;
+            int d = day_number();
+            if (sday && d != sday && season_check()) use_theme(S.theme);
+            sday = d;
+        }
         if (S.hidecur) rbx_all(1); /* backup check every 3 s (only rewrites files Roblox replaced) */
         perf_sync(0);
         return 0;
@@ -18239,6 +20376,10 @@ static void splash_render(void) {
     case DECO_FOREST: art_forest(x0, y0, x1, y1, t); break;
     case DECO_TERMINAL: art_terminal(x0, y0, x1, y1, t); break;
     case DECO_CANDY: art_candy(x0, y0, x1, y1, t); break;
+    case DECO_WINTER: art_winter(x0, y0, x1, y1, t); break;
+    case DECO_HALLOWEEN: art_halloween(x0, y0, x1, y1, t); break;
+    case DECO_SUMMER: art_summer(x0, y0, x1, y1, t); break;
+    case DECO_PHOTO: art_photo(x0, y0, x1, y1); break;
     case DECO_PLAIN: /* Launcher: plain dark, a soft blue light and a slow sheen */
         p_glow((float)(x1 - dpx(60)), (float)(y0 - dpx(40)), dpf(320), C_ACCENT, 0.16f * ease_out(t / 0.8f));
         p_glow(cxm, rcy, dpf(200), C_ACCENT, 0.12f * ease_out(t / 0.8f));
@@ -18907,6 +21048,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     log_paths();
     int first_run = g_ini[0] && GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES;
     load_settings();
+    season_check(); /* a seasonal theme, if it's time (before the loading screen picks up the theme) */
     load_binds();
     {
         wchar_t wv[96];
@@ -19004,6 +21146,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
                  (int)g_steps_ms, g_start_avg, g_start_ms > 4000 ? L" - slow" : L"");
         crumb(L"started in %d ms", g_start_ms);
     }
+    if (!first_run && !g_safe && ini_get(L"mini_on", 0)) mini_open(); /* it was in Mini mode last time */
     if (first_run) {
         save_settings();
         save_binds();
@@ -19024,7 +21167,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
         Shell_NotifyIconW(NIM_MODIFY, &g_nid);
         g_nid.szInfo[0] = 0;
     }
-    if (S.open_start && !g_autostarted) ui_open(-1);
+    if (S.open_start && !g_autostarted && !g_mini) ui_open(-1);
 #ifdef CH_TEST
     {
         wchar_t tb[8];
@@ -19046,12 +21189,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
         if (GetEnvironmentVariableW(L"CH_IMPORT_FILE", tb, 8)) { settings_import(g_host); save_settings(); }
         if (GetEnvironmentVariableW(L"CH_CODETEST", tb, 8)) { /* codes with the new tail, both ways */
             Settings keep = S;
-            S.motion = 2; S.grad = 1; S.grad_color = 7; S.grad_dir = 1;
+            S.motion = 3; S.grad = 2; S.grad_color = 7; S.grad_dir = 1; S.anim = 6;
             wchar_t c1[40];
             xh_code(c1);
             XhCode d;
             int ok = xh_code_decode(c1, &d);
-            log_info(L"codetest: %s ok=%d motion=%d grad=%d gcol=%d gdir=%d style=%d", c1, ok, d.motion, d.grad, d.gcol, d.gdir, d.style);
+            log_info(L"codetest: %s ok=%d motion=%d grad=%d gcol=%d gdir=%d style=%d anim=%d", c1, ok, d.motion, d.grad, d.gcol, d.gdir, d.style, d.anim);
             S.motion = 0; S.grad = 0;
             xh_code(c1);
             ok = xh_code_decode(c1, &d);

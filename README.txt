@@ -1,4 +1,74 @@
-Crosshair Overlay v1.17.1 - by simplysoul
+Crosshair Overlay v1.30.0 - by simplysoul
+
+NEW IN 1.30.0
+  - Profiles: NPROF 10. g_prof_name (ini p<n>_name) and g_prof_pic (p<n>_pic = id of pic_<id>.bmp, 96x96, in the
+    settings folder) sit beside the Profile struct. prof_move() reorders; unnamed ones keep the "Profile N" they
+    had. The first three slots have the Load profile hotkeys. Empty slots have no ini keys.
+  - Pictures: pic_load() decodes with GDI+ (jpg / png / bmp / gif, up to 60 MB) and turns phone photos upright
+    (jpg_turn() reads the Exif tag). They stay on this PC: not in exports, reports or usage stats.
+  - My theme (TH_CUSTOM, still number 7): theme_picture.img, ini theme_pic / theme_pic_name / theme_blur (0-10) /
+    theme_strength (1-10) / theme_accent2 (-1 = mixed from the accent). DECO_PHOTO draws it behind the whole window.
+  - Themes 29-31: Winter, Halloween, Summer. Seasonal: ini season_auto, season_theme (the one it put on),
+    season_prev (yours), season_done (season + year already handled, so choosing another theme sticks).
+  - Favorites: ini fav_styles = style numbers in the order they were starred.
+  - Shape, Themes, My theme, Profiles and Panel pages scroll (g_pgs, g_page_end).
+  - Publisher: Health > Adoption. Stacked bars per day (14 / 30 / 90) of players per version, from Usage lines
+    only. A player counts on their newest version for 14 days after their last line.
+
+NEW IN 1.29.7
+  - Wording: SHIFT_NAMES[0] "Custom fade"; shift_desc() gives "<name>: N colors" for the Color page header,
+    the Effects "Color set" row and status lines.
+
+NEW IN 1.29.6
+  - fx_grad_set() passed S.grad as a 0/1 flag, so the main layer's two-tone drew as a smooth blend: fixed.
+  - render(): inside / outside measures the shape first (min / max radius of what's drawn, every 2nd pixel)
+    and splits at 45% of that span. If the span is under 3 px or under 30% of the radius (rings, small dots,
+    plain squares) it splits left / right instead. Smooth "from center" uses the same span.
+  - Shape tiles: main_fx_begin() / l2_fx_begin() so every tile shows the layer's effect; ~15 fps redraw while
+    a color-changing effect is on. Layer 2's rainbow / color shift no longer run ahead of layer 1.
+
+NEW IN 1.29.5
+  - Layer 2 effects: S.l2_anim (0 / 1 rainbow / 3-9 color shift), S.l2_grad (0 / 2 two-tone), l2_grad_color,
+    l2_grad_dir. ini layer2_effect / layer2_twotone / layer2_color2 / layer2_split. l2_fx_begin() / l2_fx_end()
+    set g_dyn_* and the gradient around layer 2's render (overlay and preview) and put them back.
+  - Profiles: 4 new fields (NPFIELD 26). Recent looks saved with 22 fields still load (NPFIELD_OLD).
+  - Not in crosshair codes (codes never held layer 2).
+
+NEW IN 1.29.4
+  - Color shift: S.anim 3..9 (3 = your color fading into S.grad_color, 4-9 = XSHIFT palettes). fx_color()
+    returns the blended color (one trip round the palette every ~8 s at Medium). Profiles / recent looks keep
+    it in the same "effect" field, so no new profile field. Codes: main bits say Rainbow (1); the 3rd tail
+    character's bits 1-3 carry the palette + 1, so 1.29.3 and older fall back to Rainbow.
+  - Color page "Color-changing" section (H_RAINBOW / H_XSHIFT); Effects > Color effect has a 6th choice, Shift.
+
+NEW IN 1.29.3
+  - Two-tone moved up front: Color page section (5 per row, 28 px split dots, split chip = H_GRADDIR),
+    5th Color effect segment (S.grad = 2). Inside / outside now splits at 42% of the size (was 50%).
+
+NEW IN 1.29.2
+  - Accent (g_accent / ini ui_accent): 0 theme, 1-8 presets, 9 your own (ui_accent_rgb, Windows' color picker),
+    10 match the crosshair (lightened / darkened to stay readable), 11-15 color-changing (SHIFT_STOPS, period
+    36 / 18 / 8 s by ui_accent_speed; still while Reduce motion is on; the panel redraws about 11 times a second).
+    ui_accent_per = 1: [theme_accent] t<theme>=<accent> per theme, falling back to ui_accent.
+    accent_apply() puts the accent on g_th each paint (hover preview on the Panel page, live accents).
+  - Two-tone: S.grad = 2 (ini gradient=2). render() turns the blend into a 1 px-soft split at the middle
+    (across) or half the size (from center). Color page "Two-tone" row = TWOTONE pairs; Effects > Gradient
+    has Smooth / Two-tone. Codes: an optional 3rd tail character (bit 0 two-tone, bit 4 parity); older
+    decoders read only 2 characters, so they get a smooth gradient.
+
+NEW IN 1.29.1
+  - Motion 3 = Spin counter-clockwise (codes: the 2 motion bits already allowed it; 1.29.0 apps read it as Spin).
+    Breathe strength: S.breathe 0..2 (ini "breathe"), BREATHE_AMP {0.06, 0.12, 0.22}. Profiles store it.
+  - Effect timer: 33 ms (16 ms only while a click reaction runs), off while the crosshair is hidden.
+  - Profile icons / color tiles draw the gradient and a tilted spin. The copied-code card previews the code
+    on hover (draw_preview applies it to a saved copy of S and puts everything back).
+  - Mini mode: ini mini_on (reopens at start), action "mini" (Keybinds), WS_EX_LAYERED alpha 150 after
+    1.2 s with the mouse away, size -/+ and a color dot (saved colors, else presets).
+  - Pins: pin icon on setting results in search; drag a pin chip to reorder (6 px before it counts as a drag).
+  - Achievements: hover shows progress for Collector / Theme hopper / Regular.
+  - Publisher: Health counts Feedback messages per version (good / needs work, newest comment). The News
+    window's Post menu has "Pick a date and time..." (date/time pickers, local time) and "Edit the scheduled
+    announcement" (loads [news_sched] back with its time and Remove setting; Save reschedules it).
 
 NEW IN 1.29.0
   - Motion (S.motion, ini "motion"): 1 Breathe scales by 1 + 0.12 sin, 2 Spin rotates the sample point in
@@ -188,7 +258,7 @@ NEW IN 1.24.0 - new layout (launcher style)
     Each page lists its sections at the top of the content card (Crosshair: Shape, Color,
     Size & Look, Effects; Settings: Keybinds, FPS Boost, General, Updates). Keys 1-0 and
     Tab still jump between all ten sections.
-  - Right panel: Preview (live preview, Copy crosshair code, your 3 profiles like a friends
+  - Right panel: Preview (live preview, Copy crosshair code, your profiles like a friends
     list, Done) or News (latest announcement + this version's release notes). A new
     announcement switches the panel to News by itself.
   - The circle at the top right is your crosshair: click it to hide / show it in game.

@@ -1,3 +1,61 @@
+v1.30  More profiles, favorites and your own theme
+Save up to 10 profiles, each with its own name and picture, and drag them into any order (right-click one, or click its dots, for everything you can do)
+Favorites: point at a crosshair and click its star to keep it at the top of the Crosshair page
+My theme: put any picture from your PC behind the panel, set its blur and strength, and pick colors or match them to the picture
+Three new themes: Winter, Halloween and Summer
+Seasonal themes: turn them on (Themes page) and each one comes on by itself at the right time of year, then your own theme comes back
+Pages that are taller than the window scroll now, so nothing is cut off at the bottom
+Mini mode shows all your profiles, and you can search for a profile by its name
+
+v1.29.7  Clearer color set names
+"Your two colors" is now "Custom fade", and every color set says how many colors it has (Sunset: 3 colors, Candy: 4 colors, Rainbow: every color)
+Color-changing accents no longer flash toggles and button text from white to black as they pass bright colors
+
+v1.29.6  Two-tone and color-changing on every crosshair
+Two-tone now has a crisp edge on every crosshair (it was blending like a gradient)
+Inside / outside works on every shape: it follows each crosshair's own shape, and thin rings like Circle split left / right instead of showing one color
+Every shape tile on the Crosshair page shows your two-tone or color-changing colors, for the main layer and Layer 2
+Rainbow and Color shift on Layer 2 now run in sync with the main layer
+
+v1.29.5  Layer 2 colors
+Layer 2 can be two-tone and color-changing too: switch to Layer 2 on the Color page and pick from the same Two-tone and Color-changing sections
+Layer 2 has its own two-tone split (left / right or inside / outside) and its own color effect, separate from the main layer
+For Layer 2, "Custom fade" fades between Layer 2's color and the main layer's color
+Click a selected two-tone or color-changing option again to turn it off
+Profiles and recent crosshairs remember Layer 2's colors
+
+v1.29.4  Color shift
+New Color shift effect: your crosshair slowly drifts through a set of colors: Sunset, Ocean, Aurora, Fire, Candy or Neon
+Or fade between two colors you choose ("Custom fade")
+A new Color-changing section on the Color page has Rainbow and every Color shift set, one click each
+Crosshair codes keep Color shift (older versions show it as Rainbow)
+
+v1.29.3  Two-tone, front and center
+Two-tone has its own section on the Color page with big split dots, and a Left / right or Inside / outside switch right there
+Two-tone is its own choice under Effects > Color effect
+Your color in the Colors grid shows its two-tone split
+Inside / outside two-tone splits a little further in, so both colors show clearly on every crosshair
+
+v1.29.2  Accent colors and two-tone crosshairs
+Pick any accent color you like (the + swatch), or have the accent match your crosshair's color
+Color-changing accents: Rainbow, Sunset, Ocean, Aurora and Fire slowly drift through their colors (Slow / Medium / Fast)
+An accent for each theme: turn it on and every theme keeps the accent you pick for it
+Point at an accent to try it on the whole panel before you click
+Two-tone crosshair colors: 10 ready-made pairs on the Color page, split down the middle or one color inside and another outside
+The Gradient effect has a Smooth / Two-tone choice, and crosshair codes keep two-tone (older versions show it as a smooth gradient)
+
+v1.29.1  Mini mode upgrades and pin tweaks
+Spin can turn the other way: pick Clockwise or Counter-clockwise under Motion
+Breathe has a strength setting: Subtle, Normal or Bold
+Profile icons and color tiles show your gradient and spin, so you can tell them apart at a glance
+Mini mode opens again next time if you left it open, and has its own hotkey (set it in Keybinds)
+Mini mode fades to see-through when your mouse isn't over it, so it doesn't block your game
+Change the size and color right from Mini mode
+Pin a setting straight from search (the pin next to a result), and drag pins to put them in your order
+Point at a locked achievement to see how far along you are, like "Collector: 2 of 10 so far"
+Point at the "You copied a crosshair code" card to see that crosshair in the preview before you use it
+Spin and the other effects use less CPU: 30 frames a second, and nothing at all while the crosshair is hidden
+
 v1.29  Motion, Mini mode and more
 New Motion effect: Breathe (gently grows and shrinks) or Spin, and it works with any color effect
 New Gradient color effect: blend your crosshair into a second color, across or from the center out

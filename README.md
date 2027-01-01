@@ -5,9 +5,9 @@ A crosshair overlay and FPS booster for Roblox, by simplysoul.
 **[Download the latest version](https://github.com/nickcrump28/crosshair-overlay/releases/latest/download/CrosshairOverlay.exe)**
 (Windows 10 / 11 — just run CrosshairOverlay.exe, it updates itself.)
 
-## What's new in v1.29.0
+## What's new in v1.30.0
 
-- Spin and Breathe motion, gradient colors, a Mini mode that floats over your game, pinned settings, copied codes you can use in one click, feedback in the News tab, and achievements to unlock.
+- Save up to 10 profiles with names and pictures, star your favorite crosshairs, build your own theme from any picture, and get new Winter, Halloween and Summer themes that can come on by themselves.
 
 Every version's changes: [changelog.txt](changelog.txt) • All downloads: [Releases](https://github.com/nickcrump28/crosshair-overlay/releases)
 
